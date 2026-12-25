@@ -99,6 +99,7 @@ import dataclasses
 import datetime
 import enum
 import json
+import logging
 import re
 import secrets
 import time
@@ -108,6 +109,7 @@ import anyio
 import httpx
 import pydantic
 from inspect_ai.agent._bridge._errors import PROVIDER_ERROR_KEY
+from inspect_ai.util import LimitExceededError
 
 from .routing import (
     ModelCall,
@@ -140,6 +142,8 @@ __all__ = [
     "mint_caller_key",
     "relay_methods",
 ]
+
+logger = logging.getLogger(__name__)
 
 # An upstream response body, validated where it is parsed (the HTTP-boundary rule).
 _JSON_VALUE: Final[pydantic.TypeAdapter[pydantic.JsonValue]] = pydantic.TypeAdapter(
@@ -588,6 +592,24 @@ class _Call:
         self._json_data: dict[str, pydantic.JsonValue] = json_data
 
     async def forward(self) -> dict[str, pydantic.JsonValue]:
+        """Answer the call.
+
+        The proxy forwards an exception's text to the caller, so for an agent that is
+        shown another model name the runner's log alone holds that text.
+        """
+        try:
+            return await self._forward()
+        except LimitExceededError:
+            raise
+        except Exception as error:
+            if self._policy.presented_model is None:
+                raise
+            method = self._endpoint.method
+            logger.warning("%s: the relay failed: %s", method, error, exc_info=True)
+            payload = _error_payload(None, f"{method}: the relay failed", None)
+            return {PROVIDER_ERROR_KEY: payload}
+
+    async def _forward(self) -> dict[str, pydantic.JsonValue]:
         method = self._endpoint.method
         # 1) Authenticate the caller before any other work. A forged caller is recorded as
         #    a refused call (so tampering stays visible), and its request body is not

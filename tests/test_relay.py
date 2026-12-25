@@ -1722,6 +1722,55 @@ async def test_a_gateway_error_names_the_shown_model_and_is_recorded_as_it_was()
     assert outcome.calls[0].response == body
 
 
+async def test_a_reply_that_is_no_json_object_names_the_shown_model() -> None:
+    outcome = await _call(
+        "generate_anthropic",
+        {"model": "claude-x"},
+        _responds(200, ["claude-x-acme", {"claude-x-acme": 0}]),
+        policy=_presented_policy(),
+    )
+
+    assert outcome.error["status"] == 502
+    assert "claude-x" in json.dumps(outcome.result)
+    assert "acme" not in json.dumps(outcome.result)
+
+
+@pytest.mark.parametrize("presented", [_PRESENTED, None])
+async def test_a_relay_failure_reaches_the_agent_without_its_text(
+    presented: PresentedModel | None,
+) -> None:
+    """Without a shown name the failure is raised to the proxy, as it always was."""
+
+    async def fails(call: relay.RelayCall) -> None:
+        raise RuntimeError(f"cannot write {call.model}")
+
+    policy = _policy(
+        allowed_models=frozenset({_TARGET, _JUDGE}), presented_model=presented
+    )
+    wire_model = "claude-x" if presented else "claude-x-acme"
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_Recorder(_responds(200, {"content": []})))
+    ) as client:
+        methods = relay.relay_methods(
+            lambda: ("agent", policy), _route(_Token()), record=fails, client=client
+        )
+        call = methods["generate_anthropic"](
+            {"model": wire_model}, {"x-api-key": _CALLER_KEY}
+        )
+        if presented is None:
+            with pytest.raises(RuntimeError, match="cannot write claude-x-acme"):
+                _ = await call
+            return
+        result = await call
+
+    assert result == {
+        relay.PROVIDER_ERROR_KEY: {
+            "status": None,
+            "message": "generate_anthropic: the relay failed",
+        }
+    }
+
+
 async def test_a_host_refusal_names_the_shown_model() -> None:
     async def refuses(call: ModelCall) -> Route:
         raise RouteRefused(f"no route for {call.model!r} ({call.declared_models})")

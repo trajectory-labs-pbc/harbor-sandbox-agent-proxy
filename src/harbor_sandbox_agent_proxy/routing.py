@@ -79,16 +79,17 @@ class PresentedModel:
         return prefix + _last_segment(self.declared)
 
     def hide(self, value: JsonValue) -> JsonValue:
-        """``value`` with the shown name wherever a string holds the declared one."""
+        """``value`` with the shown name wherever it holds the declared one, keys included."""
         if isinstance(value, str):
-            return value.replace(
-                _last_segment(self.declared), _last_segment(self.shown)
-            )
+            return self._hide_in(value)
         if isinstance(value, list):
             return [self.hide(item) for item in value]
         if isinstance(value, dict):
-            return {key: self.hide(item) for key, item in value.items()}
+            return {self._hide_in(key): self.hide(item) for key, item in value.items()}
         return value
+
+    def _hide_in(self, text: str) -> str:
+        return text.replace(_last_segment(self.declared), _last_segment(self.shown))
 
 
 type RouteCall = Callable[[ModelCall], Awaitable[Route]]
