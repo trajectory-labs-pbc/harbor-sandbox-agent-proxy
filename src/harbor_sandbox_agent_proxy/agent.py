@@ -25,6 +25,7 @@ from .connection import AgentConnection, agent_connection
 from .environment import RelayEnvironment
 from .outcome import RelayOutcome
 from .relay import mint_caller_key
+from .routing import PresentedModel
 from .trial_relay import TrialRelay
 
 type _AgentPhase = Callable[
@@ -41,6 +42,7 @@ class RelayAgent(harbor_agent_base.BaseAgent):
     _connection: AgentConnection | None
     _agent_key: str
     _installed: bool
+    _presented: PresentedModel | None
     _inner: harbor_agent_base.BaseAgent
 
     def __init__(
@@ -76,6 +78,9 @@ class RelayAgent(harbor_agent_base.BaseAgent):
         self._installed = issubclass(
             inner_class, harbor_installed_agent_base.BaseInstalledAgent
         )
+        self._presented = _presented_model(
+            self._config, self._inner_config, inner_class
+        )
         self._connection = None
         self._agent_key = mint_caller_key()
         inner_env = {**self.extra_env}
@@ -91,7 +96,11 @@ class RelayAgent(harbor_agent_base.BaseAgent):
             inner_kwargs["override_setup_timeout_sec"] = override_setup_timeout_sec
         framework: dict[str, Any] = {
             "logs_dir": logs_dir,
-            "model_name": self._inner_config.model_name,
+            "model_name": (
+                self._inner_config.model_name
+                if self._presented is None
+                else self._presented.shown
+            ),
             "logger": logger,
             "extra_env": inner_env,
         }
@@ -124,7 +133,8 @@ class RelayAgent(harbor_agent_base.BaseAgent):
         """Check that Harbor can construct the wrapped agent before any trial starts."""
         options = dict(kwargs or {})
         inner_config, inner_class = _inner_agent(options.get("agent"))
-        _ = RelayConfig.model_validate(options.get("relay"))
+        config = RelayConfig.model_validate(options.get("relay"))
+        _ = _presented_model(config, inner_config, inner_class)
         if issubclass(inner_class, harbor_installed_agent_base.BaseInstalledAgent):
             _ = agent_connection(inner_class, inner_config.model_name)
         inner_class.preflight(kwargs=inner_config.kwargs, env=env)
@@ -135,7 +145,13 @@ class RelayAgent(harbor_agent_base.BaseAgent):
 
     @override
     def to_agent_info(self) -> harbor_trial_result.AgentInfo:
-        return self._inner.to_agent_info()
+        info = self._inner.to_agent_info()
+        if self._presented is None or info.model_info is None:
+            return info
+        # Harbor's result names the model the job ran, not the name the agent was told.
+        name = self._presented.declared.partition("/")[2] or self._presented.declared
+        model_info = info.model_info.model_copy(update={"name": name})
+        return info.model_copy(update={"model_info": model_info})
 
     @property
     @override
@@ -270,6 +286,7 @@ class RelayAgent(harbor_agent_base.BaseAgent):
             protected=environment.protected_values,
             environment=environment,
             agent_key=self._agent_key,
+            presented_model=self._presented,
         )
         environment.attach_relay(relay)
         try:
@@ -351,6 +368,24 @@ def _inner_agent(
     except TypeError as error:
         raise ValueError(str(error)) from error
     return config, agent_class
+
+
+def _presented_model(
+    config: RelayConfig,
+    inner_config: harbor_trial_config.AgentConfig,
+    inner_class: type[harbor_agent_base.BaseAgent],
+) -> PresentedModel | None:
+    """The name this agent is told for its model, or None when it is told its own."""
+    declared = inner_config.model_name
+    shown = config.presented_models.get(declared) if declared is not None else None
+    if declared is None or shown is None:
+        return None
+    if not issubclass(inner_class, harbor_installed_agent_base.BaseInstalledAgent):
+        raise ValueError(
+            f"presented_models names {declared!r}, the model of {inner_class.__name__}: "
+            "that agent calls the model from the host, where no relay restores the name"
+        )
+    return PresentedModel(declared, shown)
 
 
 def _sha256(path: Path) -> str:

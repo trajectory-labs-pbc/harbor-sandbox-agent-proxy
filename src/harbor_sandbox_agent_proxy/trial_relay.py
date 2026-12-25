@@ -44,7 +44,7 @@ from .relay import (
     mint_caller_key,
     relay_methods,
 )
-from .routing import RouteCall
+from .routing import PresentedModel, RouteCall
 from .sandbox_adapter import HarborSandboxEnvironment
 from .sandbox_binding import bind_sandbox_environment
 from .task_metadata import BridgedMcpServer
@@ -74,6 +74,7 @@ class TrialRelay:
     port: int | None = None
     phase: RelayPhase = "agent"
     verifier_key: str = dataclasses.field(default_factory=mint_caller_key)
+    presented_model: PresentedModel | None = None
     calls: list[RelayCall] = dataclasses.field(default_factory=list)
     events: list[inspect_ai.event.Event] = dataclasses.field(default_factory=list)
     verifier_conversation: dict[str, pydantic.JsonValue] | None = None
@@ -283,6 +284,7 @@ class TrialRelay:
             max_request_bytes=self.config.max_request_bytes,
             max_calls=self.config.max_calls,
             max_recorded_bytes=self.config.max_recorded_bytes,
+            presented_model=self.presented_model if self.phase == "agent" else None,
         )
 
     async def _hold_proxy(

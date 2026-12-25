@@ -103,6 +103,17 @@ bridged_mcp_servers = [
 ]
 ```
 
+An installed agent can be told another name for its model, for example when the declared
+name holds an account the agent must not know. Map the declared name to the shown one in
+the `relay` object of the agent wrapper:
+`"presented_models": {"anthropic/claude-sonnet-4-5-team-a": "anthropic/claude-sonnet-4-5"}`.
+During its turn the agent may call only the shown name, and the relay sends the call
+upstream as the declared model. The model name in answers and errors is the shown one.
+Every other model name is refused in the same words. An answer that quotes the agent's own
+text renames it there too, so an agent that already suspects the declared name can confirm it.
+Records and the verifier's phase keep the declared names. What the model itself writes is
+not changed.
+
 An agent whose own loop runs on the host constructs its model client before Harbor
 creates the environment. Its `api_base` is therefore the job composer’s responsibility
 to set; the package does not derive it from the relay.

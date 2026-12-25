@@ -99,6 +99,7 @@ import dataclasses
 import datetime
 import enum
 import json
+import logging
 import re
 import secrets
 import time
@@ -108,8 +109,16 @@ import anyio
 import httpx
 import pydantic
 from inspect_ai.agent._bridge._errors import PROVIDER_ERROR_KEY
+from inspect_ai.util import LimitExceededError
 
-from .routing import ModelCall, RequestDialect, RouteCall, RouteRefused, endpoint_url
+from .routing import (
+    ModelCall,
+    PresentedModel,
+    RequestDialect,
+    RouteCall,
+    RouteRefused,
+    endpoint_url,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -133,6 +142,8 @@ __all__ = [
     "mint_caller_key",
     "relay_methods",
 ]
+
+logger = logging.getLogger(__name__)
 
 # An upstream response body, validated where it is parsed (the HTTP-boundary rule).
 _JSON_VALUE: Final[pydantic.TypeAdapter[pydantic.JsonValue]] = pydantic.TypeAdapter(
@@ -245,6 +256,10 @@ def mint_caller_key() -> str:
     return secrets.token_urlsafe(32)
 
 
+# Where each dialect's reply holds what the model wrote.
+_MODEL_OUTPUT_KEYS: Final = frozenset({"content", "choices", "output", "candidates"})
+
+
 def _model_name_for_endpoint(model: str, provider: _Provider) -> str:
     """Return an endpoint's bare model name or reject a mismatched provider prefix."""
     prefix, separator, bare = model.partition("/")
@@ -314,6 +329,9 @@ class RelayPolicy:
         allowed_betas: ``anthropic-beta`` values passed through; any other value is
             dropped and recorded. ``None`` forwards the client's header as it sent it.
         max_request_bytes / max_calls / max_recorded_bytes: Per-phase resource caps.
+        presented_model: The phase's one model and the name its caller knows it by. The
+            caller may then name no other model, and reads the shown name in every
+            answer; the record keeps the declared one.
     """
 
     caller_key: str
@@ -328,6 +346,7 @@ class RelayPolicy:
     max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES
     max_calls: int = DEFAULT_MAX_CALLS
     max_recorded_bytes: int = DEFAULT_MAX_RECORDED_BYTES
+    presented_model: PresentedModel | None = None
 
     def permits_tool(self, name: str | None) -> bool:
         """Whether a function or custom tool named ``name`` is admitted to the request."""
@@ -567,9 +586,30 @@ class _Call:
         # proxy's provider-shaped refusal rather than escaping the handler.
         self._wire_model: str | None = _model_name(json_data)
         self._model: str | None = None
+        # Set once the call is admitted: before that an answer quotes only the caller,
+        # and renaming there would tell it which guess was right.
+        self._presented: PresentedModel | None = None
         self._json_data: dict[str, pydantic.JsonValue] = json_data
 
     async def forward(self) -> dict[str, pydantic.JsonValue]:
+        """Answer the call.
+
+        The proxy forwards an exception's text to the caller, so for an agent that is
+        shown another model name the runner's log alone holds that text.
+        """
+        try:
+            return await self._forward()
+        except LimitExceededError:
+            raise
+        except Exception as error:
+            if self._policy.presented_model is None:
+                raise
+            method = self._endpoint.method
+            logger.warning("%s: the relay failed: %s", method, error, exc_info=True)
+            payload = _error_payload(None, f"{method}: the relay failed", None)
+            return {PROVIDER_ERROR_KEY: payload}
+
+    async def _forward(self) -> dict[str, pydantic.JsonValue]:
         method = self._endpoint.method
         # 1) Authenticate the caller before any other work. A forged caller is recorded as
         #    a refused call (so tampering stays visible), and its request body is not
@@ -588,12 +628,14 @@ class _Call:
         try:
             body = self._json_data
             stripped = self._endpoint.confine(body, self._policy)
+            called = self._wire_model
+            allowed = self._policy.allowed_models
+            if self._policy.presented_model is not None:
+                called = self._policy.presented_model.declared_name(called)
+                allowed = {self._policy.presented_model.declared}
+                self._presented = self._policy.presented_model
             route = await self._forwarder.route(
-                ModelCall(
-                    self._endpoint.dialect,
-                    self._wire_model,
-                    tuple(sorted(self._policy.allowed_models)),
-                )
+                ModelCall(self._endpoint.dialect, called, tuple(sorted(allowed)))
             )
             self._model = route.model
             if body.get("model") != self._model:
@@ -667,17 +709,17 @@ class _Call:
             recorded = True
             if status is not None and 200 <= status < 300:
                 if isinstance(resp_body, dict):
-                    return resp_body
+                    return self._answer(resp_body)
                 payload = _error_payload(
                     502,
                     f"{method}: gateway returned a {status} with a non-object body",
                     resp_body,
                 )
-                return {PROVIDER_ERROR_KEY: payload}
+                return self._answer({PROVIDER_ERROR_KEY: payload})
             payload = _error_payload(
                 status, _upstream_message(method, status, resp_body), resp_body
             )
-            return {PROVIDER_ERROR_KEY: payload}
+            return self._answer({PROVIDER_ERROR_KEY: payload})
         finally:
             if not recorded:
                 self._release_reservation(reservation_bytes)
@@ -702,7 +744,22 @@ class _Call:
                 stripped=stripped,
                 refused=message,
             )
-        return {PROVIDER_ERROR_KEY: payload}
+        return self._answer({PROVIDER_ERROR_KEY: payload})
+
+    def _answer(
+        self, body: dict[str, pydantic.JsonValue]
+    ) -> dict[str, pydantic.JsonValue]:
+        """What the caller reads of ``body``, which the record already holds as it was.
+
+        The model's own output is left alone: the caller sends it back, and a turn that
+        differs from the recorded reply would no longer match it.
+        """
+        if self._presented is None:
+            return body
+        return {
+            key: value if key in _MODEL_OUTPUT_KEYS else self._presented.hide(value)
+            for key, value in body.items()
+        }
 
     async def _emit(
         self,
