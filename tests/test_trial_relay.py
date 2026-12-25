@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import dataclasses
 import datetime
 import json
 import types
@@ -28,6 +29,7 @@ from harbor_sandbox_agent_proxy.outcome import EventSink, RelayOutcome, TrialIde
 from harbor_sandbox_agent_proxy.relay import RelayCall, RelayPhase, relay_methods
 from harbor_sandbox_agent_proxy.routing import (
     ModelCall,
+    PresentedModel,
     RequestDialect,
     Route,
     auth_headers,
@@ -915,3 +917,65 @@ async def test_configured_policy_reaches_the_forwarder(tmp_path: Path) -> None:
         )
         == 1
     )
+
+
+async def test_the_shown_name_is_the_agents_alone_and_only_during_its_turn() -> None:
+    """The judge is declared under the name the agent is shown. In its turn the agent
+    reaches its own model by it, in the verifier's phase the judge reaches its own, and a
+    process the agent left running reaches neither."""
+    sent: list[object] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["model"])
+        return httpx.Response(200, json={"content": []})
+
+    relay = dataclasses.replace(
+        _relay(
+            settings=_settings(
+                declared_models=["anthropic/m-acme", "anthropic/m"],
+                presented_models={"anthropic/m-acme": "anthropic/m"},
+            )
+        ),
+        presented_model=PresentedModel("anthropic/m-acme", "anthropic/m"),
+    )
+
+    async def record(call: RelayCall) -> None:
+        del call
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        generate = relay_methods(
+            relay.current_policy, relay.route, record=record, client=client
+        )["generate_anthropic"]
+
+        async def call(model: str, key: str) -> str:
+            return json.dumps(await generate({"model": model}, {"x-api-key": key}))
+
+        _ = await call("m", relay.agent_key)
+        assert sent == ["m-acme"]
+
+        await relay.end_agent_phase()
+        for model in ("m", "m-acme"):
+            answer = await call(model, relay.agent_key)
+            assert "not authenticated" in answer
+            assert "acme" not in answer
+        assert sent == ["m-acme"]
+
+        _ = await call("m", relay.verifier_key)
+        _ = await call("m-acme", relay.verifier_key)
+        assert sent == ["m-acme", "m", "m-acme"]
+
+
+@pytest.mark.parametrize(
+    ("presented", "message"),
+    [
+        ({"anthropic/other": "anthropic/m"}, "is not declared"),
+        ({"anthropic/claude-test": "openai/m"}, "only in its last segment"),
+        ({"anthropic/claude-test": "m"}, "only in its last segment"),
+        ({"anthropic/claude-test": "anthropic/"}, "only in its last segment"),
+    ],
+)
+def test_presented_models_only_rename_declared_ones(
+    presented: dict[str, str], message: str
+) -> None:
+    with pytest.raises(pydantic.ValidationError, match=message):
+        _ = _settings(presented_models=presented)

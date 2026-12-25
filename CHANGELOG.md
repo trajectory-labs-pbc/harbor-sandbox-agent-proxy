@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Adds the relay setting `presented_models`: the name an installed agent is told in place of its own declared model. In its turn the agent may call that name alone, the relay sends the declared model upstream, and answers and errors carry the shown name. Records and the verifier's phase keep the declared names.
+
 ## 0.1.2
 
 - Records each installed agent caller key before setup and preserves it through relay shutdown so host redaction covers setup-only trials.

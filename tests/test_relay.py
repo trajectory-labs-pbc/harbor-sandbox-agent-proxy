@@ -66,6 +66,7 @@ import pytest
 from harbor_sandbox_agent_proxy import relay
 from harbor_sandbox_agent_proxy.routing import (
     ModelCall,
+    PresentedModel,
     RequestDialect,
     Route,
     RouteCall,
@@ -1621,6 +1622,207 @@ async def test_a_declared_gemini_model_that_is_no_model_id_is_refused() -> None:
 
     assert "not a valid model id" in str(outcome.error["message"])
     assert outcome.recorder.requests == []
+
+
+# --- a presented model --------------------------------------------------------------
+
+
+_TARGET = "anthropic/claude-x-acme"
+_JUDGE = "anthropic/claude-x"
+_PRESENTED = PresentedModel(_TARGET, "anthropic/claude-x")
+
+
+def _presented_policy(
+    presented: PresentedModel = _PRESENTED, *others: str
+) -> relay.RelayPolicy:
+    return _policy(
+        allowed_models=frozenset({presented.declared, *others}),
+        presented_model=presented,
+    )
+
+
+@pytest.mark.parametrize("wire_model", ["claude-x", "anthropic/claude-x"])
+async def test_the_shown_name_is_sent_upstream_as_the_declared_model(
+    wire_model: str,
+) -> None:
+    """A judge is declared under the very name the agent is shown: the agent's call must
+    still go to its own model, never to the judge's row."""
+    outcome = await _call(
+        "generate_anthropic",
+        {"model": wire_model},
+        _responds(200, {"model": "claude-x-acme", "content": []}),
+        policy=_presented_policy(_PRESENTED, _JUDGE),
+    )
+
+    assert outcome.forwarded["model"] == "claude-x-acme"
+    assert outcome.result == {"model": "claude-x", "content": []}
+    [call] = outcome.calls
+    assert call.model == "claude-x-acme"
+    assert call.request == {"model": "claude-x-acme"}
+    assert call.response == {"model": "claude-x-acme", "content": []}
+
+
+async def test_without_a_presented_model_the_same_name_reaches_the_judges_row() -> None:
+    outcome = await _call(
+        "generate_anthropic",
+        {"model": "claude-x"},
+        _responds(200, {"model": "claude-x", "content": []}),
+        policy=_policy(allowed_models=frozenset({_TARGET, _JUDGE})),
+    )
+
+    assert outcome.forwarded["model"] == "claude-x"
+
+
+@pytest.mark.parametrize(
+    "guess",
+    [
+        "claude-x-acme",
+        "anthropic/claude-x-acme",
+        "claude-judge-acme",
+        "claude-x-other",
+        "x",
+        "",
+        "/claude-x",
+        "openai/claude-x",
+    ],
+)
+async def test_a_guessed_name_is_refused_alike_right_or_wrong(guess: str) -> None:
+    outcome = await _call(
+        "generate_anthropic",
+        {"model": guess},
+        _responds(200, {"content": []}),
+        policy=_presented_policy(_PRESENTED, "anthropic/claude-judge-acme"),
+    )
+
+    assert outcome.recorder.requests == []
+    assert outcome.error == {
+        "status": None,
+        "message": f"generate_anthropic: model {guess!r} is not one this agent may call",
+    }
+
+
+async def test_a_gateway_error_names_the_shown_model_and_is_recorded_as_it_was() -> (
+    None
+):
+    body: _Json = {
+        "error": {"type": "not_found", "message": "model 'claude-x-acme' is dead"},
+        "models": ["claude-x-acme"],
+    }
+    outcome = await _call(
+        "generate_anthropic",
+        {"model": "claude-x"},
+        _responds(404, body),
+        policy=_presented_policy(),
+    )
+
+    assert "acme" not in json.dumps(outcome.result)
+    assert "model 'claude-x' is dead" in str(outcome.error["message"])
+    assert outcome.calls[0].response == body
+
+
+async def test_a_host_refusal_names_the_shown_model() -> None:
+    async def refuses(call: ModelCall) -> Route:
+        raise RouteRefused(f"no route for {call.model!r} ({call.declared_models})")
+
+    outcome = await _call(
+        "generate_anthropic",
+        {"model": "claude-x"},
+        _responds(200, {}),
+        policy=_presented_policy(_PRESENTED, "anthropic/claude-judge-acme"),
+        route=refuses,
+    )
+
+    assert "acme" not in json.dumps(outcome.result)
+    assert "acme" in str(outcome.calls[0].refused)
+
+
+async def test_what_the_model_wrote_is_left_as_it_was() -> None:
+    """The agent sends its turns back, and each must still match the recorded reply."""
+    content: pydantic.JsonValue = [{"type": "text", "text": "I am claude-x-acme"}]
+    outcome = await _call(
+        "generate_anthropic",
+        {"model": "claude-x"},
+        _responds(200, {"model": "claude-x-acme", "content": content}),
+        policy=_presented_policy(),
+    )
+
+    assert outcome.result == {"model": "claude-x", "content": content}
+
+
+@pytest.mark.parametrize(
+    ("method", "declared", "events"),
+    [
+        (
+            "generate_anthropic",
+            "anthropic/m-acme",
+            [
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "1",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "m-acme",
+                        "content": [],
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                    },
+                },
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "usage": {"output_tokens": 1},
+                },
+                {"type": "message_stop"},
+            ],
+        ),
+        (
+            "generate_responses",
+            "openai/m-acme",
+            [
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "1",
+                        "status": "completed",
+                        "model": "m-acme",
+                        "output": [],
+                    },
+                }
+            ],
+        ),
+        (
+            "generate_google",
+            "google/m-acme",
+            [
+                {
+                    "modelVersion": "m-acme",
+                    "candidates": [{"index": 0, "finishReason": "STOP"}],
+                }
+            ],
+        ),
+    ],
+)
+async def test_a_streamed_reply_names_the_shown_model(
+    method: str, declared: str, events: list[_Json]
+) -> None:
+    body: _Json = {"model": "m", "contents": []}
+    if method != "generate_google":
+        body["stream"] = True
+    outcome = await _call(
+        method,
+        body,
+        _sse_events_responds(events),
+        policy=_presented_policy(
+            PresentedModel(declared, declared.removesuffix("-acme"))
+        ),
+    )
+
+    assert relay.PROVIDER_ERROR_KEY not in outcome.result
+    assert "acme" not in json.dumps(outcome.result)
+    assert "m-acme" in json.dumps(outcome.calls[0].response)
+    assert outcome.calls[0].model == "m-acme"
 
 
 # --- betas and phases ---------------------------------------------------------------------
