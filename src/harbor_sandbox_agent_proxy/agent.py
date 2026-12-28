@@ -384,17 +384,19 @@ def _presented_model(
     if not config.presented_models:
         return None
     declared = inner_config.model_name
+    # Checked first: no entry makes such an agent valid, a model mapped to itself included.
+    if not issubclass(inner_class, harbor_installed_agent_base.BaseInstalledAgent):
+        raise ValueError(
+            f"presented_models does not work with {inner_class.__name__}: that agent "
+            f"calls its model {declared!r} from the host, where no relay restores the "
+            "name; run it in a job without presented_models"
+        )
     shown = config.presented_models.get(declared) if declared is not None else None
     if declared is None or shown is None:
         raise ValueError(
             f"presented_models has no entry for {declared!r}, the model of "
             f"{inner_class.__name__}: spell the entry as the agent's model_name, or map "
             "the model to itself"
-        )
-    if not issubclass(inner_class, harbor_installed_agent_base.BaseInstalledAgent):
-        raise ValueError(
-            f"presented_models names {declared!r}, the model of {inner_class.__name__}: "
-            "that agent calls the model from the host, where no relay restores the name"
         )
     return PresentedModel(declared, shown)
 

@@ -898,6 +898,21 @@ def test_an_agent_the_mapping_does_not_name_is_refused_at_start(
         )
 
 
+@pytest.mark.parametrize("entry", ["anthropic/claude-test", "anthropic/claude-other"])
+def test_an_agent_that_calls_from_the_host_is_refused_without_advice_to_add_an_entry(
+    entry: str,
+) -> None:
+    config = {**_installed_agent_config(), "import_path": f"{__name__}:LoopAgent"}
+    settings = {
+        **_PRESENTED_RELAY,
+        "declared_models": ["anthropic/claude-test", "anthropic/claude-other"],
+        "presented_models": {entry: entry},
+    }
+    with pytest.raises(ValueError, match="does not work with") as refused:
+        agent.RelayAgent.preflight({"agent": config, "relay": settings})
+    assert "to itself" not in str(refused.value)
+
+
 def test_a_runner_loop_agent_cannot_be_shown_another_name() -> None:
     config = {
         "import_path": f"{__name__}:LoopAgent",
