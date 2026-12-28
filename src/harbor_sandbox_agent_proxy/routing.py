@@ -9,6 +9,8 @@ import re
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Final
 
+from pydantic import JsonValue
+
 
 class RequestDialect(enum.StrEnum):
     """The provider API addressed by a sandbox proxy request."""
@@ -50,6 +52,50 @@ class Route:
 
 class RouteRefused(Exception):
     """A host refused to send the sandbox model call upstream."""
+
+
+@dataclasses.dataclass(frozen=True)
+class PresentedModel:
+    """The agent's own model, and the name the agent is told in its place.
+
+    Both are as the job names them. They differ in their last ``/`` segment alone
+    (``RelayConfig.presented_models`` checks it), so the endpoint and the provider
+    prefix rules are the same for either name.
+    """
+
+    declared: str
+    shown: str
+
+    def declared_name(self, model: str | None) -> str:
+        """The declared name of the model the agent called by its shown name.
+
+        Any other name is refused, the declared one and every other declared model
+        included: an agent that guesses a name must not learn that it exists. The
+        refusal quotes only what the agent itself sent.
+        """
+        if model is None or not f"/{self.shown}".endswith(f"/{model}"):
+            raise RouteRefused(f"model {model!r} is not one this agent may call")
+        prefix = model.removesuffix(_last_segment(self.shown))
+        return prefix + _last_segment(self.declared)
+
+    @property
+    def shown_name(self) -> str:
+        """The shown name as a reply gives it, without its provider prefix."""
+        return _last_segment(self.shown)
+
+    def hide(self, value: JsonValue) -> JsonValue:
+        """``value`` with the shown name wherever it holds the declared one, keys included."""
+        if isinstance(value, str):
+            return self.hide_text(value)
+        if isinstance(value, list):
+            return [self.hide(item) for item in value]
+        if isinstance(value, dict):
+            return {self.hide_text(key): self.hide(item) for key, item in value.items()}
+        return value
+
+    def hide_text(self, text: str) -> str:
+        """``text`` with the shown name wherever it holds the declared one."""
+        return text.replace(_last_segment(self.declared), self.shown_name)
 
 
 type RouteCall = Callable[[ModelCall], Awaitable[Route]]
@@ -183,6 +229,10 @@ def _undeclared_message(call: ModelCall) -> str:
         f"model {call.model!r} is not one the launch declared for this phase "
         f"({sorted(call.declared_models)})"
     )
+
+
+def _last_segment(model: str) -> str:
+    return model.rpartition("/")[2]
 
 
 def _first_set(environment: Mapping[str, str], names: tuple[str, ...]) -> str | None:

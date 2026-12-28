@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import operator
+import re
 import types
 from collections.abc import AsyncGenerator, Callable, Generator
 from pathlib import Path, PurePosixPath
@@ -27,6 +28,7 @@ from harbor_sandbox_agent_proxy import agent, trial_relay
 from harbor_sandbox_agent_proxy.config import RelayConfig
 from harbor_sandbox_agent_proxy.environment import RelayEnvironment
 from harbor_sandbox_agent_proxy.outcome import RelayOutcome
+from harbor_sandbox_agent_proxy.routing import PresentedModel
 from harbor_sandbox_agent_proxy.trial_relay import TrialRelay
 from tests.test_relay_environment import _empty_relay_outcome, _inner
 from tests.test_relay_environment import _environment as _relay_environment
@@ -828,3 +830,78 @@ def test_the_inner_agents_own_kwarg_stands_when_the_trial_passes_none(
     )
     assert PlainAgent.latest is not None
     assert read(PlainAgent.latest) == expected
+
+
+_PRESENTED_RELAY: dict[str, object] = {
+    **RELAY,
+    "declared_models": ["anthropic/claude-test-acme", "anthropic/claude-test"],
+    "presented_models": {"anthropic/claude-test-acme": "anthropic/claude-test"},
+}
+
+
+async def test_the_agent_is_told_the_shown_name_and_the_result_keeps_its_model(
+    tmp_path: Path,
+) -> None:
+    wrapper = agent.RelayAgent(
+        logs_dir=tmp_path / "logs",
+        agent=_installed_agent_config(model_name="anthropic/claude-test-acme"),
+        relay=_PRESENTED_RELAY,
+    )
+
+    inner = InstalledAgent.latest
+    assert inner is not None
+    assert inner.model_name == "anthropic/claude-test"
+    assert "acme" not in repr(vars(inner))
+    model_info = wrapper.to_agent_info().model_info
+    assert model_info is not None
+    assert (model_info.provider, model_info.name) == ("anthropic", "claude-test-acme")
+
+    await wrapper.run("do work", _environment(tmp_path), agent_context.AgentContext())
+    assert FakeTrialRelay.latest is not None
+    assert FakeTrialRelay.latest.kwargs["presented_model"] == PresentedModel(
+        "anthropic/claude-test-acme", "anthropic/claude-test"
+    )
+
+
+def test_an_agent_whose_model_maps_to_itself_is_told_its_own(tmp_path: Path) -> None:
+    _ = agent.RelayAgent(
+        logs_dir=tmp_path / "logs",
+        agent=_installed_agent_config(),
+        relay={
+            **_PRESENTED_RELAY,
+            "presented_models": {"anthropic/claude-test": "anthropic/claude-test"},
+        },
+    )
+    assert InstalledAgent.latest is not None
+    assert InstalledAgent.latest.model_name == "anthropic/claude-test"
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "claude-test-acme",
+        "Anthropic/claude-test-acme",
+        "anthropic/claude-test",
+        None,
+    ],
+)
+def test_an_agent_the_mapping_does_not_name_is_refused_at_start(
+    tmp_path: Path, model_name: str | None
+) -> None:
+    config = {**_installed_agent_config(), "model_name": model_name}
+    message = "has no entry for " + re.escape(repr(model_name))
+    with pytest.raises(ValueError, match=message):
+        agent.RelayAgent.preflight({"agent": config, "relay": _PRESENTED_RELAY})
+    with pytest.raises(ValueError, match=message):
+        _ = agent.RelayAgent(
+            logs_dir=tmp_path / "logs", agent=config, relay=_PRESENTED_RELAY
+        )
+
+
+def test_a_runner_loop_agent_cannot_be_shown_another_name() -> None:
+    config = {
+        "import_path": f"{__name__}:LoopAgent",
+        "model_name": "anthropic/claude-test-acme",
+    }
+    with pytest.raises(ValueError, match="no relay restores the name"):
+        agent.RelayAgent.preflight({"agent": config, "relay": _PRESENTED_RELAY})
