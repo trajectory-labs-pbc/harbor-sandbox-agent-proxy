@@ -542,6 +542,70 @@ async def test_a_two_call_relay_conversation_is_accepted_with_its_final_reply(
     ]
 
 
+def _responses_call(status: str, text: str | None) -> RelayCall:
+    output: list[object] = []
+    if text is not None:
+        content = {"type": "output_text", "text": text, "annotations": []}
+        output.append(
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [content],
+            }
+        )
+    return RelayCall.model_validate(
+        {
+            **_call().model_dump(),
+            "method": "generate_responses",
+            "provider": "openai",
+            "dialect": "responses",
+            "model": "gpt",
+            "request": {"model": "gpt", "input": "Solve the task.", "stream": True},
+            "response": {
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 1,
+                "model": "gpt",
+                "status": status,
+                "output": output,
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+                "error": {"code": "server_error", "message": "try again"}
+                if status == "failed"
+                else None,
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize("partial", [None, "half an ans"])
+async def test_a_failed_reply_the_agent_recovered_from_is_no_part_of_the_conversation(
+    partial: str | None,
+) -> None:
+    relay_instance = _relay()
+
+    await relay_instance.record(_responses_call("failed", partial))
+    await relay_instance.record(_responses_call("completed", "FINAL ANSWER"))
+    await relay_instance.end_agent_phase()
+
+    failed = [
+        event.error is not None
+        for event in relay_instance.events
+        if isinstance(event, inspect_ai.event.ModelEvent)
+    ]
+    assert failed == [True, False]
+    assert relay_instance.verifier_conversation is not None
+    messages = relay_instance.verifier_conversation["messages"]
+    assert isinstance(messages, list)
+    last = messages[-1]
+    assert isinstance(last, dict)
+    assert "FINAL ANSWER" in json.dumps(last)
+    assert "half an ans" not in json.dumps(messages)
+
+
 async def test_later_side_call_cannot_vouch_for_a_fabricated_selected_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

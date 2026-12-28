@@ -256,6 +256,38 @@ async def test_an_answered_call_whose_request_cannot_be_converted_is_an_errored_
     assert event.call is not None and event.call.error is True
 
 
+async def test_a_reply_that_says_it_failed_is_an_errored_event() -> None:
+    reply: _Json = {
+        "id": "resp_1",
+        "status": "failed",
+        "output": [],
+        "error": {"code": "server_error", "message": "try again"},
+    }
+    event = await _event(
+        _call(
+            method="generate_responses",
+            dialect="responses",
+            provider="openai",
+            request={"model": "gpt", "input": "hi", "stream": True},
+            response=reply,
+        )
+    )
+
+    assert event.error is not None and "the gateway's reply failed" in event.error
+    assert event.output.choices == []
+    assert event.call is not None and event.call.error is True
+    assert event.call.response == reply
+
+
+async def test_only_a_responses_reply_can_say_that_it_failed() -> None:
+    call = _call()
+    assert isinstance(call.response, dict)
+    event = await _event(_call(response={**call.response, "status": "failed"}))
+
+    assert event.error is None
+    assert event.output.completion == "hello"
+
+
 async def test_a_2xx_call_that_is_not_an_object_is_an_errored_event() -> None:
     event = await _event(_call(response=["not", "an", "object"]))
 

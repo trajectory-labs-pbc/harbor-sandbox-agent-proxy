@@ -6,7 +6,7 @@ keeps the provider bodies verbatim as the event's ``ModelCall``. Each event also
 the relay's own facts about the call in ``ModelEvent.metadata["sandbox_agent_proxy"]``
 (``relay_facts``): its phase, HTTP status, latency, the ``anthropic-beta`` and
 ``anthropic-version`` headers it was forwarded with (never an auth header: the relay
-records none) and what confinement stripped. A call the gateway refused or never
+records none) and what confinement stripped. A call the gateway refused, failed or never
 answered, or whose bodies the converters cannot read, is an errored event (empty
 ``choices``, ``error`` set, ``call.error`` true) rather than a gap, so a failed judge call
 is visible with its status and betas. Only a refused caller (a wrong key) yields no
@@ -26,6 +26,8 @@ import inspect_ai.event
 import inspect_ai.model
 import inspect_ai.tool
 import pydantic
+
+from .routing import RequestDialect
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -94,10 +96,10 @@ async def model_event_from_call(call: RelayCall) -> inspect_ai.event.ModelEvent 
     """The ``ModelEvent`` for ``call``, or ``None`` for a refused caller.
 
     An answered call (a 2xx object body) is converted with Inspect's converters. A call
-    that failed (no status, a non-2xx status), or whose request or response the converters
-    cannot read, is the same event with empty ``choices``, ``error`` naming why,
-    ``call.error`` true and no working time; its input is the converted request when that
-    much converts, else empty.
+    that failed (no status, a non-2xx status, a reply that says it failed), or whose
+    request or response the converters cannot read, is the same event with empty
+    ``choices``, ``error`` naming why, ``call.error`` true and no working time; its input
+    is the converted request when that much converts, else empty.
     """
     if not call.authenticated:
         return None
@@ -220,15 +222,25 @@ def _answer(call: RelayCall) -> dict[str, pydantic.JsonValue] | None:
     """The gateway's answer: its 2xx object body, or None when the call failed.
 
     The relay's own rule: only a 2xx object body goes back to the agent as a response;
-    anything else went back as a provider-shaped error.
+    anything else went back as a provider-shaped error. A Responses reply can say itself
+    that it failed. The agent then asks again, so that reply is no turn of its own.
     """
     if (
         call.status is not None
         and 200 <= call.status < 300
         and isinstance(call.response, dict)
+        and not _reply_failed(call)
     ):
         return call.response
     return None
+
+
+def _reply_failed(call: RelayCall) -> bool:
+    return (
+        call.dialect is RequestDialect.RESPONSES
+        and isinstance(call.response, dict)
+        and call.response.get("status") == "failed"
+    )
 
 
 def _call_error(call: RelayCall) -> str | None:
@@ -238,6 +250,8 @@ def _call_error(call: RelayCall) -> str | None:
     body = json.dumps(call.response, separators=(",", ":"))
     if call.status is None:
         return f"{call.method}: the request never reached the gateway: {body}"
+    if _reply_failed(call) and 200 <= call.status < 300:
+        return f"{call.method}: the gateway's reply failed: {body}"
     return f"{call.method}: the gateway returned HTTP {call.status}: {body}"
 
 

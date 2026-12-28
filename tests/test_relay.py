@@ -1231,6 +1231,104 @@ async def test_a_failed_reply_is_recorded_as_the_gateway_sent_it() -> None:
     assert (outcome.calls[0].status, outcome.calls[0].response) == (200, _FAILED_REPLY)
 
 
+@pytest.mark.parametrize("reply", [{}, {"error": None}, {"error": "overloaded"}])
+async def test_a_failed_reply_without_a_reason_is_a_gateway_error(reply: _Json) -> None:
+    outcome = await _call(
+        "generate_responses",
+        {"model": "gpt", "input": "hi", "stream": True},
+        _sse_events_responds(
+            [
+                {
+                    "type": "response.failed",
+                    "response": {"id": "r", "status": "failed", "output": [], **reply},
+                }
+            ]
+        ),
+    )
+
+    assert outcome.error["status"] == 502
+    assert outcome.error["message"] == "generate_responses: gateway returned HTTP 502"
+    assert outcome.error["body"] == {"error": reply.get("error")}
+    assert len(outcome.recorder.requests) == 1
+
+
+@pytest.mark.parametrize("status", ["completed", "incomplete"])
+async def test_a_reply_that_did_not_fail_reaches_the_client(status: str) -> None:
+    reply: _Json = {"id": "r", "status": status, "output": [], "error": None}
+    outcome = await _call(
+        "generate_responses",
+        {"model": "gpt", "input": "hi", "stream": True},
+        _sse_events_responds([{"type": f"response.{status}", "response": reply}]),
+    )
+
+    assert outcome.result == reply
+
+
+async def test_only_a_responses_reply_can_say_that_it_failed() -> None:
+    reply: _Json = {"id": "c", "status": "failed", "choices": [], "error": None}
+    outcome = await _call(
+        "generate_completions",
+        {"model": "gpt", "messages": [], "stream": True},
+        _responds(200, reply),
+    )
+
+    assert outcome.result == reply
+
+
+async def test_a_server_error_with_a_code_that_lasts_is_not_retried() -> None:
+    error: _Json = {"type": "server_error", "code": "invalid_prompt", "message": "m"}
+    outcome = await _call(
+        "generate_responses",
+        {"model": "gpt", "input": "hi", "stream": True},
+        _sse_events_responds([{"type": "error", "error": error}]),
+    )
+
+    assert outcome.error["status"] == 400
+    assert len(outcome.recorder.requests) == 1
+
+
+@pytest.mark.parametrize("nested", [{}, {"code": None}, {"type": "tokens"}])
+async def test_an_events_own_code_stands_in_for_a_missing_nested_one(
+    nested: _Json,
+) -> None:
+    outcome = await _call(
+        "generate_responses",
+        {"model": "gpt", "input": "hi", "stream": True},
+        _sse_events_responds(
+            [
+                {
+                    "type": "error",
+                    "code": "rate_limit_exceeded",
+                    "error": {**nested, "message": "slow"},
+                }
+            ]
+        ),
+    )
+
+    assert outcome.error["status"] == 429
+    assert outcome.error["body"] == {
+        **nested,
+        "message": "slow",
+        "code": "rate_limit_exceeded",
+    }
+
+
+@pytest.mark.parametrize("message", [None, ""])
+async def test_a_gateways_empty_message_does_not_replace_the_relays(
+    message: str | None,
+) -> None:
+    outcome = await _call(
+        "generate_completions",
+        {"model": "gpt", "messages": []},
+        _responds(400, {"error": {"code": "bad", "message": message}}),
+    )
+
+    assert outcome.error["body"] == {
+        "code": "bad",
+        "message": "generate_completions: gateway returned HTTP 400",
+    }
+
+
 async def test_a_failed_reply_to_an_unstreamed_request_is_returned_as_it_is() -> None:
     outcome = await _call(
         "generate_responses", {"model": "gpt"}, _responds(200, _FAILED_REPLY)
@@ -1246,6 +1344,7 @@ async def test_a_failed_reply_to_an_unstreamed_request_is_returned_as_it_is() ->
         ({"type": "tokens", "code": "rate_limit_exceeded"}, 429),
         ({"type": "service_unavailable_error", "code": "server_is_overloaded"}, 503),
         ({"type": "service_unavailable_error", "code": "slow_down"}, 503),
+        ({"type": "server_error", "code": "rate_limit_exceeded"}, 429),
     ],
 )
 async def test_a_nested_responses_error_event_is_retried_by_its_code_or_type(
@@ -1850,6 +1949,11 @@ async def test_a_known_request_error_reaches_the_agent_as_its_known_words_alone(
         "`tool_use` ids must be unique",
         "Invalid `signature` in `thinking` block",
         "Invalid `data` in `redacted_thinking` block",
+        "`thinking` or `redacted_thinking` blocks in the latest assistant message cannot "
+        "be modified",
+        "adaptive thinking is not supported",
+        '"thinking.type.enabled" is not supported',
+        "does not support the effort parameter",
     ],
 )
 async def test_every_known_request_error_keeps_its_words_and_its_numbers(

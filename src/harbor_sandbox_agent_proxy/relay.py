@@ -291,6 +291,12 @@ _REQUEST_ERROR_TEXT_RE: Final = re.compile(
             r"`tool_use` ids must be unique",
             r"invalid `signature` in `thinking` block",
             r"invalid `data` in `redacted_thinking` block",
+            r"`?thinking`? or `?redacted_thinking`? blocks in the latest assistant message"
+            r" cannot be modified",
+            # A setting the model does not take.
+            r"adaptive thinking is not supported",
+            r"\"thinking\.type\.(?:enabled|adaptive)\" is not supported",
+            r"does not support the effort parameter",
         )
     ),
     re.IGNORECASE,
@@ -749,20 +755,23 @@ class _Call:
             recorded = True
             if status is not None and 200 <= status < 300:
                 if isinstance(resp_body, dict):
-                    failure = resp_body.get("error")
                     # The sandbox proxy streams every reply as a completed one, so a
-                    # failed one has to reach the client as an error.
+                    # failed one has to reach the client as an error. One that gives no
+                    # reason is the gateway's failure, which a client may retry.
                     if (
                         self._endpoint.dialect is RequestDialect.RESPONSES
                         and body.get("stream") is True
                         and resp_body.get("status") == "failed"
-                        and isinstance(failure, dict)
                     ):
-                        failed = _responses_error_status(failure)
+                        reason = resp_body.get("error")
+                        failed = (
+                            _responses_error_status(reason)
+                            if isinstance(reason, dict)
+                            else 502
+                        )
+                        failure: pydantic.JsonValue = {"error": reason}
                         return self._upstream_error(
-                            failed,
-                            _upstream_message(method, failed, resp_body),
-                            resp_body,
+                            failed, _upstream_message(method, failed, failure), failure
                         )
                     return self._answer(resp_body)
                 return self._upstream_error(
@@ -824,11 +833,12 @@ class _Call:
             error = body.get("error") if isinstance(body, dict) else None
             body = {"error": _without_text(error, message)}
         # The sandbox proxy lays the body over the ``error`` object it builds for an
-        # OpenAI client, which reads ``code`` there and not one level further down.
+        # OpenAI client, which reads ``code`` there and not one level further down. A
+        # null message would hide the relay's own.
         if self._endpoint.provider is _Provider.OPENAI and isinstance(body, dict):
             error = body.get("error")
             if isinstance(error, dict):
-                body = error
+                body = error if error.get("message") else {**error, "message": message}
         return {PROVIDER_ERROR_KEY: _error_payload(status, message, body)}
 
     def _answer(
@@ -1491,12 +1501,14 @@ _RESPONSES_ERROR_STATUS: Final[dict[str, int]] = {
 
 
 def _responses_error_status(error: dict[str, pydantic.JsonValue]) -> int:
-    """The HTTP status an error of a Responses stream implies, by its code or its type."""
-    for key in ("code", "type"):
-        status = _RESPONSES_ERROR_STATUS.get(str(error.get(key)))
-        if status is not None:
-            return status
-    return 400
+    """The HTTP status an error of a Responses stream implies.
+
+    Its code decides, and its type only when it has no code: an error of type
+    ``server_error`` can carry a code that no retry changes.
+    """
+    code = error.get("code")
+    reason = code if isinstance(code, str) else error.get("type")
+    return _RESPONSES_ERROR_STATUS.get(str(reason), 400)
 
 
 def _assemble_responses_stream(
@@ -1524,7 +1536,7 @@ def _assemble_responses_stream(
         elif etype == "error":
             nested = event.get("error")
             error = dict(nested) if isinstance(nested, dict) else {}
-            if not error and event.get("code") is not None:
+            if not isinstance(error.get("code"), str) and event.get("code") is not None:
                 error["code"] = event["code"]
             if not isinstance(error.get("message"), str):
                 message = event.get("message")
