@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import operator
+import re
 import types
 from collections.abc import AsyncGenerator, Callable, Generator
 from pathlib import Path, PurePosixPath
@@ -862,14 +863,39 @@ async def test_the_agent_is_told_the_shown_name_and_the_result_keeps_its_model(
     )
 
 
-def test_an_agent_on_another_model_is_told_its_own(tmp_path: Path) -> None:
+def test_an_agent_whose_model_maps_to_itself_is_told_its_own(tmp_path: Path) -> None:
     _ = agent.RelayAgent(
         logs_dir=tmp_path / "logs",
         agent=_installed_agent_config(),
-        relay=_PRESENTED_RELAY,
+        relay={
+            **_PRESENTED_RELAY,
+            "presented_models": {"anthropic/claude-test": "anthropic/claude-test"},
+        },
     )
     assert InstalledAgent.latest is not None
     assert InstalledAgent.latest.model_name == "anthropic/claude-test"
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "claude-test-acme",
+        "Anthropic/claude-test-acme",
+        "anthropic/claude-test",
+        None,
+    ],
+)
+def test_an_agent_the_mapping_does_not_name_is_refused_at_start(
+    tmp_path: Path, model_name: str | None
+) -> None:
+    config = {**_installed_agent_config(), "model_name": model_name}
+    message = "has no entry for " + re.escape(repr(model_name))
+    with pytest.raises(ValueError, match=message):
+        agent.RelayAgent.preflight({"agent": config, "relay": _PRESENTED_RELAY})
+    with pytest.raises(ValueError, match=message):
+        _ = agent.RelayAgent(
+            logs_dir=tmp_path / "logs", agent=config, relay=_PRESENTED_RELAY
+        )
 
 
 def test_a_runner_loop_agent_cannot_be_shown_another_name() -> None:

@@ -259,6 +259,22 @@ def mint_caller_key() -> str:
 # Where each dialect's reply holds what the model wrote.
 _MODEL_OUTPUT_KEYS: Final = frozenset({"content", "choices", "output", "candidates"})
 
+# Where each dialect's reply names the model that answered.
+_REPLY_MODEL_KEYS: Final = ("model", "modelVersion")
+
+# The errors whose text describes the request, which the caller wrote and its CLI may
+# correct (a prompt that is too long). The text of any other error is about the gateway or
+# the account, so a caller that is shown another model name does not read it.
+_REQUEST_ERROR_STATUSES: Final = frozenset({400, 413, 422})
+# A provider can put an account's identity in a request error too.
+_ACCOUNT_TEXT_RE: Final = re.compile(
+    r"account|organi[sz]ation|\borg[-_]|project|profile|workspace|credential|\barn:",
+    re.IGNORECASE,
+)
+# The error fields a CLI decides on, kept only when they hold a code and not text.
+_ERROR_CODE_KEYS: Final = ("type", "code", "status")
+_ERROR_CODE_RE: Final = re.compile(r"[A-Za-z0-9_]{1,64}")
+
 
 def _model_name_for_endpoint(model: str, provider: _Provider) -> str:
     """Return an endpoint's bare model name or reject a mismatched provider prefix."""
@@ -710,16 +726,14 @@ class _Call:
             if status is not None and 200 <= status < 300:
                 if isinstance(resp_body, dict):
                     return self._answer(resp_body)
-                payload = _error_payload(
+                return self._upstream_error(
                     502,
                     f"{method}: gateway returned a {status} with a non-object body",
                     resp_body,
                 )
-                return self._answer({PROVIDER_ERROR_KEY: payload})
-            payload = _error_payload(
+            return self._upstream_error(
                 status, _upstream_message(method, status, resp_body), resp_body
             )
-            return self._answer({PROVIDER_ERROR_KEY: payload})
         finally:
             if not recorded:
                 self._release_reservation(reservation_bytes)
@@ -744,22 +758,62 @@ class _Call:
                 stripped=stripped,
                 refused=message,
             )
-        return self._answer({PROVIDER_ERROR_KEY: payload})
+        if self._presented is not None:
+            payload["message"] = self._presented.hide_text(message)
+        return {PROVIDER_ERROR_KEY: payload}
+
+    def _upstream_error(
+        self, status: int | None, message: str, body: pydantic.JsonValue
+    ) -> dict[str, pydantic.JsonValue]:
+        """What the caller reads of a failed call, which the record already holds as it was.
+
+        A gateway's error can name the account that pays, in words no search for the
+        declared name finds. A caller that is shown another name therefore reads a request
+        error only, and of any other the status and codes its CLI decides a retry on.
+        """
+        if self._presented is not None:
+            if status in _REQUEST_ERROR_STATUSES and not _ACCOUNT_TEXT_RE.search(
+                json.dumps(body, ensure_ascii=False)
+            ):
+                message = self._presented.hide_text(message)
+                body = self._presented.hide(body)
+            else:
+                message = _upstream_message(self._endpoint.method, status, None)
+                error = body.get("error") if isinstance(body, dict) else None
+                body = {"error": _without_text(error, message)}
+        return {PROVIDER_ERROR_KEY: _error_payload(status, message, body)}
 
     def _answer(
         self, body: dict[str, pydantic.JsonValue]
     ) -> dict[str, pydantic.JsonValue]:
-        """What the caller reads of ``body``, which the record already holds as it was.
+        """What the caller reads of a reply, which the record already holds as it was.
 
         The model's own output is left alone: the caller sends it back, and a turn that
-        differs from the recorded reply would no longer match it.
+        differs from the recorded reply would no longer match it. An error inside a reply
+        is the gateway's, not the model's, and loses its text.
         """
         if self._presented is None:
             return body
-        return {
+        answer = {
             key: value if key in _MODEL_OUTPUT_KEYS else self._presented.hide(value)
             for key, value in body.items()
         }
+        # Set, not searched: a provider can name the model in a spelling of its own.
+        for key in _REPLY_MODEL_KEYS:
+            if key in answer:
+                answer[key] = self._presented.shown_name
+        failed = f"{self._endpoint.method}: the gateway reported an error"
+        if answer.get("error"):
+            answer["error"] = _without_text(answer["error"], failed)
+        choices = answer.get("choices")
+        if isinstance(choices, list):
+            answer["choices"] = [
+                {**choice, "error": _without_text(choice["error"], failed)}
+                if isinstance(choice, dict) and choice.get("error")
+                else choice
+                for choice in choices
+            ]
+        return answer
 
     async def _emit(
         self,
@@ -1936,6 +1990,20 @@ def _upstream_message(method: str, status: int | None, body: pydantic.JsonValue)
             if isinstance(message, str) and message:
                 return f"{method}: gateway error (HTTP {status}): {message}"
     return f"{method}: gateway returned HTTP {status}"
+
+
+def _without_text(
+    error: pydantic.JsonValue, message: str
+) -> dict[str, pydantic.JsonValue]:
+    """``error``'s codes under ``message``, with nothing else it says."""
+    kept: dict[str, pydantic.JsonValue] = {"message": message}
+    for key in _ERROR_CODE_KEYS:
+        code = error.get(key) if isinstance(error, dict) else None
+        if isinstance(code, int) or (
+            isinstance(code, str) and _ERROR_CODE_RE.fullmatch(code)
+        ):
+            kept[key] = code
+    return kept
 
 
 def _error_payload(

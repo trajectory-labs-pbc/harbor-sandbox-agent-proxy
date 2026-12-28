@@ -63,6 +63,7 @@ from typing import TYPE_CHECKING, Literal, override
 import httpx
 import pydantic
 import pytest
+from inspect_ai.util import LimitExceededError
 
 from harbor_sandbox_agent_proxy import relay
 from harbor_sandbox_agent_proxy.routing import (
@@ -1703,26 +1704,172 @@ async def test_a_guessed_name_is_refused_alike_right_or_wrong(guess: str) -> Non
     }
 
 
-async def test_a_gateway_error_names_the_shown_model_and_is_recorded_as_it_was() -> (
+async def test_a_request_error_names_the_shown_model_and_is_recorded_as_it_was() -> (
     None
 ):
     body: _Json = {
-        "error": {"type": "not_found", "message": "model 'claude-x-acme' is dead"},
+        "error": {
+            "type": "invalid_request_error",
+            "message": "prompt is too long for 'claude-x-acme': 9 tokens > 8 maximum",
+        },
         "models": ["claude-x-acme"],
     }
     outcome = await _call(
         "generate_anthropic",
         {"model": "claude-x"},
-        _responds(404, body),
+        _responds(400, body),
         policy=_presented_policy(),
     )
 
     assert "acme" not in json.dumps(outcome.result)
-    assert "model 'claude-x' is dead" in str(outcome.error["message"])
+    assert "prompt is too long for 'claude-x': 9 tokens > 8 maximum" in str(
+        outcome.error["message"]
+    )
     assert outcome.calls[0].response == body
 
 
-async def test_a_reply_that_is_no_json_object_names_the_shown_model() -> None:
+@pytest.mark.parametrize(
+    ("status", "error", "kept"),
+    [
+        (
+            500,
+            {
+                "type": "unknown_error",
+                "message": "Model 'claude-x' sets openai_account='sts-acme' but no such "
+                "profile is configured",
+            },
+            {"type": "unknown_error"},
+        ),
+        (
+            429,
+            {
+                "type": "tokens",
+                "code": "rate_limit_exceeded",
+                "message": "Rate limit reached in organization acme-corp",
+                "param": "acme",
+            },
+            {"type": "tokens", "code": "rate_limit_exceeded"},
+        ),
+        (403, {"code": 403, "status": "PERMISSION_DENIED", "message": "acme"}, None),
+        (404, {"type": "not_found_error", "message": "no model for acme"}, None),
+        (401, {"type": "acme-corp key", "code": ["acme"], "message": "acme"}, {}),
+        (400, {"code": "bad_request", "message": "Project acme is archived"}, None),
+        (400, {"message": "arn:aws:bedrock:us-east-1:1:acme is invalid"}, {}),
+        (502, "acme is down", {}),
+    ],
+)
+async def test_an_error_about_the_account_reaches_the_agent_as_its_status_and_codes(
+    status: int, error: pydantic.JsonValue, kept: _Json | None
+) -> None:
+    body: _Json = {"error": error, "request": "acme"}
+    outcome = await _call(
+        "generate_responses",
+        {"model": "gpt-x"},
+        _responds(status, body),
+        policy=_presented_policy(PresentedModel("openai/gpt-x-acme", "openai/gpt-x")),
+    )
+
+    if kept is None:
+        assert isinstance(error, dict)
+        kept = {key: value for key, value in error.items() if key != "message"}
+    message = f"generate_responses: gateway returned HTTP {status}"
+    assert outcome.error == {
+        "status": status,
+        "message": message,
+        "body": {"error": {"message": message, **kept}},
+    }
+    assert outcome.calls[0].response == body
+
+
+async def test_a_transport_failure_reaches_the_agent_without_its_text() -> None:
+    def fails(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("no route to acme.gw.test", request=request)
+
+    outcome = await _call(
+        "generate_anthropic",
+        {"model": "claude-x"},
+        fails,
+        policy=_presented_policy(),
+    )
+
+    assert outcome.error["status"] == 502
+    assert "acme" not in json.dumps(outcome.result)
+    assert "acme.gw.test" in json.dumps(outcome.calls[0].response)
+
+
+async def test_a_stream_cut_off_anywhere_shows_nothing_of_the_declared_name() -> None:
+    """The parser's error quotes a shortened piece of the event it could not read."""
+    event = json.dumps(
+        {
+            "type": "message_start",
+            "message": {"id": "1", "model": "claude-x-acme", "content": []},
+        }
+    )
+    recorded = ""
+    for end in range(1, len(event)):
+        outcome = await _call(
+            "generate_anthropic",
+            {"model": "claude-x", "stream": True},
+            _sse_text_responds(f"data: {event[:end]}"),
+            policy=_presented_policy(),
+        )
+        assert outcome.error["status"] == 502
+        assert "acm" not in json.dumps(outcome.result)
+        recorded += json.dumps(outcome.calls[0].response)
+    assert "acme" in recorded
+
+
+@pytest.mark.parametrize("key", ["model", "modelVersion"])
+@pytest.mark.parametrize(
+    "answered",
+    ["claude-x-acme", "claude-x-20260101-acme", "Claude-X-Acme", "ft:claude-x:acme::1"],
+)
+async def test_a_reply_names_the_shown_model_however_the_provider_spells_it(
+    key: str, answered: str
+) -> None:
+    outcome = await _call(
+        "generate_anthropic",
+        {"model": "claude-x"},
+        _responds(200, {key: answered, "content": []}),
+        policy=_presented_policy(),
+    )
+
+    assert outcome.result == {key: "claude-x", "content": []}
+    assert outcome.calls[0].response == {key: answered, "content": []}
+
+
+async def test_an_error_inside_a_reply_reaches_the_agent_as_its_codes() -> None:
+    choice: _Json = {"index": 0, "message": {"content": "acme"}}
+    outcome = await _call(
+        "generate_completions",
+        {"model": "gpt-x", "messages": []},
+        _responds(
+            200,
+            {
+                "choices": [
+                    {**choice, "error": {"code": 502, "message": "acme is out"}},
+                    {**choice, "error": None},
+                ],
+                "error": {"code": "server_error", "message": "acme is out"},
+            },
+        ),
+        policy=_presented_policy(PresentedModel("openai/gpt-x-acme", "openai/gpt-x")),
+    )
+
+    message = "generate_completions: the gateway reported an error"
+    assert outcome.result == {
+        "choices": [
+            {**choice, "error": {"code": 502, "message": message}},
+            {**choice, "error": None},
+        ],
+        "error": {"code": "server_error", "message": message},
+    }
+    assert json.dumps(outcome.calls[0].response).count("acme is out") == 2
+
+
+async def test_a_reply_that_is_no_json_object_reaches_the_agent_without_its_text() -> (
+    None
+):
     outcome = await _call(
         "generate_anthropic",
         {"model": "claude-x"},
@@ -1731,8 +1878,8 @@ async def test_a_reply_that_is_no_json_object_names_the_shown_model() -> None:
     )
 
     assert outcome.error["status"] == 502
-    assert "claude-x" in json.dumps(outcome.result)
     assert "acme" not in json.dumps(outcome.result)
+    assert outcome.calls[0].response == ["claude-x-acme", {"claude-x-acme": 0}]
 
 
 @pytest.mark.parametrize("presented", [_PRESENTED, None])
@@ -1771,6 +1918,25 @@ async def test_a_relay_failure_reaches_the_agent_without_its_text(
     }
 
 
+async def test_a_limit_ends_the_agents_turn_instead_of_answering_it() -> None:
+    async def fails(call: relay.RelayCall) -> None:
+        raise LimitExceededError("token", value=2, limit=1)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_Recorder(_responds(200, {"content": []})))
+    ) as client:
+        methods = relay.relay_methods(
+            lambda: ("agent", _presented_policy()),
+            _route(_Token()),
+            record=fails,
+            client=client,
+        )
+        with pytest.raises(LimitExceededError):
+            _ = await methods["generate_anthropic"](
+                {"model": "claude-x"}, {"x-api-key": _CALLER_KEY}
+            )
+
+
 async def test_a_host_refusal_names_the_shown_model() -> None:
     async def refuses(call: ModelCall) -> Route:
         raise RouteRefused(f"no route for {call.model!r} ({call.declared_models})")
@@ -1787,17 +1953,28 @@ async def test_a_host_refusal_names_the_shown_model() -> None:
     assert "acme" in str(outcome.calls[0].refused)
 
 
-async def test_what_the_model_wrote_is_left_as_it_was() -> None:
+@pytest.mark.parametrize(
+    ("method", "provider", "key"),
+    [
+        ("generate_anthropic", "anthropic", "content"),
+        ("generate_completions", "openai", "choices"),
+        ("generate_responses", "openai", "output"),
+        ("generate_google", "google", "candidates"),
+    ],
+)
+async def test_what_the_model_wrote_is_left_as_it_was(
+    method: str, provider: str, key: str
+) -> None:
     """The agent sends its turns back, and each must still match the recorded reply."""
-    content: pydantic.JsonValue = [{"type": "text", "text": "I am claude-x-acme"}]
+    wrote: pydantic.JsonValue = [{"type": "text", "text": "I am m-acme"}]
     outcome = await _call(
-        "generate_anthropic",
-        {"model": "claude-x"},
-        _responds(200, {"model": "claude-x-acme", "content": content}),
-        policy=_presented_policy(),
+        method,
+        {"model": "m"},
+        _responds(200, {"model": "m-acme", "id": "m-acme", key: wrote}),
+        policy=_presented_policy(PresentedModel(f"{provider}/m-acme", f"{provider}/m")),
     )
 
-    assert outcome.result == {"model": "claude-x", "content": content}
+    assert outcome.result == {"model": "m", "id": "m", key: wrote}
 
 
 @pytest.mark.parametrize(

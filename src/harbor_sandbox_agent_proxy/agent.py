@@ -375,11 +375,22 @@ def _presented_model(
     inner_config: harbor_trial_config.AgentConfig,
     inner_class: type[harbor_agent_base.BaseAgent],
 ) -> PresentedModel | None:
-    """The name this agent is told for its model, or None when it is told its own."""
+    """The name this agent is told for its model, or None when the job renames none.
+
+    Once a job renames a model, an agent without an entry is refused. It would read its own
+    declared name, for example because the entry spells it another way, and the relay would
+    list and serve it every other declared model.
+    """
+    if not config.presented_models:
+        return None
     declared = inner_config.model_name
     shown = config.presented_models.get(declared) if declared is not None else None
     if declared is None or shown is None:
-        return None
+        raise ValueError(
+            f"presented_models has no entry for {declared!r}, the model of "
+            f"{inner_class.__name__}: spell the entry as the agent's model_name, or map "
+            "the model to itself"
+        )
     if not issubclass(inner_class, harbor_installed_agent_base.BaseInstalledAgent):
         raise ValueError(
             f"presented_models names {declared!r}, the model of {inner_class.__name__}: "

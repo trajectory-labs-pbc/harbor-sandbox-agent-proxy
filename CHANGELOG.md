@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Adds the relay setting `presented_models`: the name an installed agent is told in place of its own declared model. In its turn the agent may call that name alone, the relay sends the declared model upstream, and answers and errors carry the shown name. Records and the verifier's phase keep the declared names.
+- Adds the relay setting `presented_models`: the name an installed agent is told in place of its own declared model. In its turn the agent may call that name alone, the relay sends the declared model upstream, and answers carry the shown name, and an error that is not about the request itself reaches the agent as its status and codes only. An agent without an entry is then refused at start. Records and the verifier's phase keep the declared names.
 - Keeps one payload-free terminal receipt per phase when the recorded-byte cap refuses a call, including when payload recording is exhausted, and includes it in the JSON outcome.
 
 ## 0.1.2

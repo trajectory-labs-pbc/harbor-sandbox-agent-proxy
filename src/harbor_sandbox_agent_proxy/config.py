@@ -17,7 +17,8 @@ class RelayConfig(BaseModel):
     # The name an agent is told in place of its own declared model, by that model. The
     # agent's phase then admits the shown name alone, the call goes upstream under the
     # declared one, and what the agent is answered names the shown one. Records and the
-    # verifier's phase keep the declared names.
+    # verifier's phase keep the declared names. When it names any model, every agent of the
+    # job needs an entry; a model may map to itself.
     presented_models: dict[str, str] = Field(default_factory=dict)
     port: int = Field(default=13131, ge=1, le=65535)
     polling_interval: float | None = Field(default=None, gt=0)

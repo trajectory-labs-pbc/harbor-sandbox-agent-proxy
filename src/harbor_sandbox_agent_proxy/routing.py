@@ -78,18 +78,24 @@ class PresentedModel:
         prefix = model.removesuffix(_last_segment(self.shown))
         return prefix + _last_segment(self.declared)
 
+    @property
+    def shown_name(self) -> str:
+        """The shown name as a reply gives it, without its provider prefix."""
+        return _last_segment(self.shown)
+
     def hide(self, value: JsonValue) -> JsonValue:
         """``value`` with the shown name wherever it holds the declared one, keys included."""
         if isinstance(value, str):
-            return self._hide_in(value)
+            return self.hide_text(value)
         if isinstance(value, list):
             return [self.hide(item) for item in value]
         if isinstance(value, dict):
-            return {self._hide_in(key): self.hide(item) for key, item in value.items()}
+            return {self.hide_text(key): self.hide(item) for key, item in value.items()}
         return value
 
-    def _hide_in(self, text: str) -> str:
-        return text.replace(_last_segment(self.declared), _last_segment(self.shown))
+    def hide_text(self, text: str) -> str:
+        """``text`` with the shown name wherever it holds the declared one."""
+        return text.replace(_last_segment(self.declared), self.shown_name)
 
 
 type RouteCall = Callable[[ModelCall], Awaitable[Route]]
