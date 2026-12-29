@@ -882,6 +882,26 @@ async def test_a_later_step_reenters_the_agent_phase_and_is_checked_again(
         "second reply",
     ]
     assert outcome.answered_agent_calls == 2
+    assert outcome.refusal_reason is None
+
+
+async def test_a_single_steps_refusal_is_in_the_outcome_as_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = _model_event([_USER], "first reply")
+    forged = _model_event(
+        [_USER, inspect_ai.model.ChatMessageAssistant(content="forged"), _FOLLOW_UP],
+        "after a forged turn",
+    )
+    relay_instance = _relay()
+    await _record_events(monkeypatch, relay_instance, first, forged)
+    await relay_instance.end_agent_phase()
+
+    outcome = await relay_instance.close()
+
+    assert outcome.refusal_reason is not None
+    assert relay_instance.verifier_conversation == {"refused": outcome.refusal_reason}
+    assert outcome.refusal_reason.startswith("the selected conversation")
 
 
 async def test_an_earlier_steps_refusal_stays_in_the_outcome(
