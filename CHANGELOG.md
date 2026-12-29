@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-- Adds the relay setting `presented_models`: the name an installed agent is told in place of its own declared model. In its turn the agent may call that name alone, the relay sends the declared model upstream, and answers carry the shown name, and an error that is not about the request itself reaches the agent as its status and codes only. An agent without an entry is then refused at start. Records and the verifier's phase keep the declared names.
+- Adds the relay setting `presented_models`: the name an installed agent is told in place of its own declared model. In its turn the agent may call that name alone, the relay sends the declared model upstream, and answers carry the shown name, and a gateway error reaches the agent as its status, its codes and, for a known request error, the known wording only. An agent without an entry is then refused at start. Records and the verifier's phase keep the declared names.
+- Gives an OpenAI client the provider's error `code` where it reads it. The relay dropped the code of a nested Responses `error` event, sent every OpenAI error one level too deep, and let a streamed `response.failed` arrive as a completed reply, so Codex did not recognise `context_length_exceeded`. This applies with and without `presented_models`.
+- Records a Responses reply that says it failed as a failed call. It no longer counts as answered, so a run in which the agent recovers is graded on its last answer.
+- Keeps a refused conversation of an earlier step in the outcome of a multi-step trial. A later step's accepted conversation no longer hides it. The refusal of a changed assistant turn also names the harmless cause, a client that repaired its request.
+- Retries a Responses stream that reports `server_is_overloaded` or `slow_down`.
 - Keeps one payload-free terminal receipt per phase when the recorded-byte cap refuses a call, including when payload recording is exhausted, and includes it in the JSON outcome.
 
 ## 0.1.2

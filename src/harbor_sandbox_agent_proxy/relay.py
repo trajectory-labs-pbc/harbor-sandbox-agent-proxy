@@ -262,13 +262,43 @@ _MODEL_OUTPUT_KEYS: Final = frozenset({"content", "choices", "output", "candidat
 # Where each dialect's reply names the model that answered.
 _REPLY_MODEL_KEYS: Final = ("model", "modelVersion")
 
-# The errors whose text describes the request, which the caller wrote and its CLI may
-# correct (a prompt that is too long). The text of any other error is about the gateway or
-# the account, so a caller that is shown another model name does not read it.
+# A request error's text, as far as it is about the request alone. A CLI shortens or
+# repairs its request on this wording. A caller that is shown another model name reads
+# the matched words and nothing around them, because a provider can name the account in
+# any words. Each pattern therefore matches fixed words and numbers only.
 _REQUEST_ERROR_STATUSES: Final = frozenset({400, 413, 422})
-# A provider can put an account's identity in a request error too.
-_ACCOUNT_TEXT_RE: Final = re.compile(
-    r"account|organi[sz]ation|\borg[-_]|project|profile|workspace|credential|\barn:",
+_REQUEST_ERROR_TEXT_RE: Final = re.compile(
+    "|".join(
+        (
+            # Too long for the model.
+            r"prompt is too long(?:: \d+ tokens > \d+ maximum)?",
+            r"input is too long for requested model",
+            r"input length and `max_tokens` exceed context limit(?:: \d+ \+ \d+ > \d+)?",
+            r"input exceeds the context window",
+            r"maximum context length is \d+ tokens",
+            r"input token count (?:\(\d+\) )?exceeds the maximum number of tokens allowed"
+            r"(?: \(\d+\))?",
+            r"request exceeds the maximum size",
+            # A file the model cannot read.
+            r"image exceeds \d+(?:\.\d+)? MB maximum(?:: \d+ bytes > \d+ bytes)?",
+            r"image dimensions exceed max allowed size(?: for many-image requests)?"
+            r"(?:: \d+ pixels)?",
+            r"could not process image",
+            r"the PDF specified (?:is password protected|was not valid)",
+            # Blocks of the conversation that do not fit together.
+            r"`tool_use` ids were found without `tool_result` blocks immediately after",
+            r"unexpected `tool_use_id` found in `tool_result` blocks",
+            r"`tool_use` ids must be unique",
+            r"invalid `signature` in `thinking` block",
+            r"invalid `data` in `redacted_thinking` block",
+            r"`?thinking`? or `?redacted_thinking`? blocks in the latest assistant message"
+            r" cannot be modified",
+            # A setting the model does not take.
+            r"adaptive thinking is not supported",
+            r"\"thinking\.type\.(?:enabled|adaptive)\" is not supported",
+            r"does not support the effort parameter",
+        )
+    ),
     re.IGNORECASE,
 )
 # The error fields a CLI decides on, kept only when they hold a code and not text.
@@ -725,6 +755,24 @@ class _Call:
             recorded = True
             if status is not None and 200 <= status < 300:
                 if isinstance(resp_body, dict):
+                    # The sandbox proxy streams every reply as a completed one, so a
+                    # failed one has to reach the client as an error. One that gives no
+                    # reason is the gateway's failure, which a client may retry.
+                    if (
+                        self._endpoint.dialect is RequestDialect.RESPONSES
+                        and body.get("stream") is True
+                        and resp_body.get("status") == "failed"
+                    ):
+                        reason = resp_body.get("error")
+                        failed = (
+                            _responses_error_status(reason)
+                            if isinstance(reason, dict)
+                            else 502
+                        )
+                        failure: pydantic.JsonValue = {"error": reason}
+                        return self._upstream_error(
+                            failed, _upstream_message(method, failed, failure), failure
+                        )
                     return self._answer(resp_body)
                 return self._upstream_error(
                     502,
@@ -768,19 +816,29 @@ class _Call:
         """What the caller reads of a failed call, which the record already holds as it was.
 
         A gateway's error can name the account that pays, in words no search for the
-        declared name finds. A caller that is shown another name therefore reads a request
-        error only, and of any other the status and codes its CLI decides a retry on.
+        declared name finds. A caller that is shown another name therefore reads the
+        status and codes its CLI decides on, and the known wording of a request error.
         """
         if self._presented is not None:
-            if status in _REQUEST_ERROR_STATUSES and not _ACCOUNT_TEXT_RE.search(
-                json.dumps(body, ensure_ascii=False)
-            ):
-                message = self._presented.hide_text(message)
-                body = self._presented.hide(body)
-            else:
-                message = _upstream_message(self._endpoint.method, status, None)
-                error = body.get("error") if isinstance(body, dict) else None
-                body = {"error": _without_text(error, message)}
+            known = (
+                _REQUEST_ERROR_TEXT_RE.search(message)
+                if status in _REQUEST_ERROR_STATUSES
+                else None
+            )
+            message = _upstream_message(
+                self._endpoint.method,
+                status,
+                {"error": {"message": known[0]}} if known else None,
+            )
+            error = body.get("error") if isinstance(body, dict) else None
+            body = {"error": _without_text(error, message)}
+        # The sandbox proxy lays the body over the ``error`` object it builds for an
+        # OpenAI client, which reads ``code`` there and not one level further down. A
+        # null message would hide the relay's own.
+        if self._endpoint.provider is _Provider.OPENAI and isinstance(body, dict):
+            error = body.get("error")
+            if isinstance(error, dict):
+                body = error if error.get("message") else {**error, "message": message}
         return {PROVIDER_ERROR_KEY: _error_payload(status, message, body)}
 
     def _answer(
@@ -1437,7 +1495,20 @@ _RESPONSES_TERMINAL_TYPES: Final = frozenset(
 _RESPONSES_ERROR_STATUS: Final[dict[str, int]] = {
     "rate_limit_exceeded": 429,
     "server_error": 500,
+    "server_is_overloaded": 503,
+    "slow_down": 503,
 }
+
+
+def _responses_error_status(error: dict[str, pydantic.JsonValue]) -> int:
+    """The HTTP status an error of a Responses stream implies.
+
+    Its code decides, and its type only when it has no code: an error of type
+    ``server_error`` can carry a code that no retry changes.
+    """
+    code = error.get("code")
+    reason = code if isinstance(code, str) else error.get("type")
+    return _RESPONSES_ERROR_STATUS.get(str(reason), 400)
 
 
 def _assemble_responses_stream(
@@ -1452,6 +1523,8 @@ def _assemble_responses_stream(
     non-streaming endpoint returns, the same guarantee Inspect's own OpenAI Responses
     streaming provider relies on. A bare ``error`` event (no response object was ever
     created) is mapped to the status its ``code`` implies, carrying ``code`` in the body.
+    The API's reference puts ``code`` and ``message`` on the event itself; the API and its
+    gateways also send them in a nested ``error`` object, which is kept whole.
     """
     terminal: dict[str, pydantic.JsonValue] | None = None
     for event in events:
@@ -1461,17 +1534,18 @@ def _assemble_responses_stream(
             if isinstance(response, dict):
                 terminal = response
         elif etype == "error":
-            message = event.get("message")
-            code = event.get("code")
-            status = _RESPONSES_ERROR_STATUS.get(str(code), 400)
-            error_body: dict[str, pydantic.JsonValue] = {
-                "message": message
-                if isinstance(message, str)
-                else "generate_responses: stream reported an error event"
-            }
-            if code is not None:
-                error_body["code"] = code
-            raise _StreamAssemblyError(status, {"error": error_body})
+            nested = event.get("error")
+            error = dict(nested) if isinstance(nested, dict) else {}
+            if not isinstance(error.get("code"), str) and event.get("code") is not None:
+                error["code"] = event["code"]
+            if not isinstance(error.get("message"), str):
+                message = event.get("message")
+                error["message"] = (
+                    message
+                    if isinstance(message, str)
+                    else "generate_responses: stream reported an error event"
+                )
+            raise _StreamAssemblyError(_responses_error_status(error), {"error": error})
     if terminal is None:
         raise _stream_error("generate_responses: stream ended without a terminal event")
     return terminal

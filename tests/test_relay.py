@@ -1162,8 +1162,225 @@ async def test_responses_error_event_status_mapped_by_code(
     assert outcome.error["status"] == status
     error_body = outcome.error["body"]
     assert isinstance(error_body, dict)
-    assert error_body["error"] == {"message": "boom", "code": code}
+    assert error_body == {"message": "boom", "code": code}
     assert outcome.calls[0].status == status
+
+
+_TOO_LONG: _Json = {
+    "type": "invalid_request_error",
+    "code": "context_length_exceeded",
+    "message": "Your input exceeds the context window of this model. Please adjust it.",
+    "param": "input",
+}
+_FAILED_REPLY: _Json = {
+    "id": "resp_1",
+    "status": "failed",
+    "output": [],
+    "error": {k: _TOO_LONG[k] for k in ("code", "message")},
+}
+
+
+@pytest.mark.parametrize("presented", [None, PresentedModel("openai/gpt", "openai/g")])
+@pytest.mark.parametrize(
+    "responder",
+    [
+        pytest.param(_responds(400, {"error": _TOO_LONG}), id="http-400"),
+        pytest.param(
+            _sse_events_responds([{"type": "error", "error": _TOO_LONG}]),
+            id="nested-error-event",
+        ),
+        pytest.param(
+            _sse_events_responds([{**_TOO_LONG, "type": "error"}]),
+            id="flat-error-event",
+        ),
+        pytest.param(
+            _sse_events_responds(
+                [{"type": "response.failed", "response": _FAILED_REPLY}]
+            ),
+            id="failed-reply",
+        ),
+    ],
+)
+async def test_a_too_long_responses_request_reaches_the_client_with_its_code(
+    responder: Callable[[httpx.Request], httpx.Response],
+    presented: PresentedModel | None,
+) -> None:
+    """Codex reads a full context window from HTTP 400 with this ``code`` at the top of the
+    ``error`` object, which the sandbox proxy fills from the payload's body."""
+    outcome = await _call(
+        "generate_responses",
+        {"model": "g" if presented else "gpt", "input": "hi", "stream": True},
+        responder,
+        policy=_presented_policy(presented) if presented else None,
+    )
+
+    assert outcome.error["status"] == 400
+    body = outcome.error["body"]
+    assert isinstance(body, dict)
+    assert body["code"] == "context_length_exceeded"
+    assert "input exceeds the context window" in str(body["message"])
+
+
+async def test_a_failed_reply_is_recorded_as_the_gateway_sent_it() -> None:
+    outcome = await _call(
+        "generate_responses",
+        {"model": "gpt", "input": "hi", "stream": True},
+        _sse_events_responds([{"type": "response.failed", "response": _FAILED_REPLY}]),
+    )
+
+    assert (outcome.calls[0].status, outcome.calls[0].response) == (200, _FAILED_REPLY)
+
+
+@pytest.mark.parametrize("reply", [{}, {"error": None}, {"error": "overloaded"}])
+async def test_a_failed_reply_without_a_reason_is_a_gateway_error(reply: _Json) -> None:
+    outcome = await _call(
+        "generate_responses",
+        {"model": "gpt", "input": "hi", "stream": True},
+        _sse_events_responds(
+            [
+                {
+                    "type": "response.failed",
+                    "response": {"id": "r", "status": "failed", "output": [], **reply},
+                }
+            ]
+        ),
+    )
+
+    assert outcome.error["status"] == 502
+    assert outcome.error["message"] == "generate_responses: gateway returned HTTP 502"
+    assert outcome.error["body"] == {"error": reply.get("error")}
+    assert len(outcome.recorder.requests) == 1
+
+
+@pytest.mark.parametrize("status", ["completed", "incomplete"])
+async def test_a_reply_that_did_not_fail_reaches_the_client(status: str) -> None:
+    reply: _Json = {"id": "r", "status": status, "output": [], "error": None}
+    outcome = await _call(
+        "generate_responses",
+        {"model": "gpt", "input": "hi", "stream": True},
+        _sse_events_responds([{"type": f"response.{status}", "response": reply}]),
+    )
+
+    assert outcome.result == reply
+
+
+async def test_only_a_responses_reply_can_say_that_it_failed() -> None:
+    reply: _Json = {"id": "c", "status": "failed", "choices": [], "error": None}
+    outcome = await _call(
+        "generate_completions",
+        {"model": "gpt", "messages": [], "stream": True},
+        _responds(200, reply),
+    )
+
+    assert outcome.result == reply
+
+
+async def test_a_server_error_with_a_code_that_lasts_is_not_retried() -> None:
+    error: _Json = {"type": "server_error", "code": "invalid_prompt", "message": "m"}
+    outcome = await _call(
+        "generate_responses",
+        {"model": "gpt", "input": "hi", "stream": True},
+        _sse_events_responds([{"type": "error", "error": error}]),
+    )
+
+    assert outcome.error["status"] == 400
+    assert len(outcome.recorder.requests) == 1
+
+
+@pytest.mark.parametrize("nested", [{}, {"code": None}, {"type": "tokens"}])
+async def test_an_events_own_code_stands_in_for_a_missing_nested_one(
+    nested: _Json,
+) -> None:
+    outcome = await _call(
+        "generate_responses",
+        {"model": "gpt", "input": "hi", "stream": True},
+        _sse_events_responds(
+            [
+                {
+                    "type": "error",
+                    "code": "rate_limit_exceeded",
+                    "error": {**nested, "message": "slow"},
+                }
+            ]
+        ),
+    )
+
+    assert outcome.error["status"] == 429
+    assert outcome.error["body"] == {
+        **nested,
+        "message": "slow",
+        "code": "rate_limit_exceeded",
+    }
+
+
+async def test_a_nested_code_wins_over_a_different_code_of_its_event() -> None:
+    outcome = await _call(
+        "generate_responses",
+        {"model": "gpt", "input": "hi", "stream": True},
+        _sse_events_responds(
+            [
+                {
+                    "type": "error",
+                    "code": "server_error",
+                    "error": {"code": "context_length_exceeded", "message": "full"},
+                }
+            ]
+        ),
+    )
+
+    assert outcome.error["status"] == 400
+    assert outcome.error["body"] == {
+        "code": "context_length_exceeded",
+        "message": "full",
+    }
+    assert len(outcome.recorder.requests) == 1
+
+
+@pytest.mark.parametrize("message", [None, ""])
+async def test_a_gateways_empty_message_does_not_replace_the_relays(
+    message: str | None,
+) -> None:
+    outcome = await _call(
+        "generate_completions",
+        {"model": "gpt", "messages": []},
+        _responds(400, {"error": {"code": "bad", "message": message}}),
+    )
+
+    assert outcome.error["body"] == {
+        "code": "bad",
+        "message": "generate_completions: gateway returned HTTP 400",
+    }
+
+
+async def test_a_failed_reply_to_an_unstreamed_request_is_returned_as_it_is() -> None:
+    outcome = await _call(
+        "generate_responses", {"model": "gpt"}, _responds(200, _FAILED_REPLY)
+    )
+
+    assert outcome.result == _FAILED_REPLY
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        ({"type": "server_error", "code": None}, 500),
+        ({"type": "tokens", "code": "rate_limit_exceeded"}, 429),
+        ({"type": "service_unavailable_error", "code": "server_is_overloaded"}, 503),
+        ({"type": "service_unavailable_error", "code": "slow_down"}, 503),
+        ({"type": "server_error", "code": "rate_limit_exceeded"}, 429),
+    ],
+)
+async def test_a_nested_responses_error_event_is_retried_by_its_code_or_type(
+    error: _Json, status: int
+) -> None:
+    outcome = await _call(
+        "generate_responses",
+        {"model": "gpt", "input": "hi", "stream": True},
+        _sse_events_responds([{"type": "error", "error": {**error, "message": "m"}}]),
+    )
+
+    assert outcome.error["status"] == status
+    assert len(outcome.recorder.requests) == 4
 
 
 async def test_a_non_sse_2xx_response_to_a_streamed_request_is_returned_without_retry() -> (
@@ -1704,28 +1921,121 @@ async def test_a_guessed_name_is_refused_alike_right_or_wrong(guess: str) -> Non
     }
 
 
-async def test_a_request_error_names_the_shown_model_and_is_recorded_as_it_was() -> (
-    None
-):
+@pytest.mark.parametrize("status", [400, 413, 422])
+async def test_a_known_request_error_reaches_the_agent_as_its_known_words_alone(
+    status: int,
+) -> None:
     body: _Json = {
         "error": {
             "type": "invalid_request_error",
-            "message": "prompt is too long for 'claude-x-acme': 9 tokens > 8 maximum",
+            "message": "acme: prompt is too long: 9 tokens > 8 maximum for acme",
         },
         "models": ["claude-x-acme"],
     }
     outcome = await _call(
         "generate_anthropic",
         {"model": "claude-x"},
-        _responds(400, body),
+        _responds(status, body),
         policy=_presented_policy(),
     )
 
-    assert "acme" not in json.dumps(outcome.result)
-    assert "prompt is too long for 'claude-x': 9 tokens > 8 maximum" in str(
-        outcome.error["message"]
+    message = (
+        f"generate_anthropic: gateway error (HTTP {status}): "
+        "prompt is too long: 9 tokens > 8 maximum"
     )
+    assert outcome.error == {
+        "status": status,
+        "message": message,
+        "body": {"error": {"message": message, "type": "invalid_request_error"}},
+    }
     assert outcome.calls[0].response == body
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "prompt is too long",
+        "Prompt is too long: 9 tokens > 8 maximum",
+        "Input is too long for requested model",
+        "input length and `max_tokens` exceed context limit: 7 + 2 > 8",
+        "input exceeds the context window",
+        "maximum context length is 8 tokens",
+        "input token count (9) exceeds the maximum number of tokens allowed (8)",
+        "Request exceeds the maximum size",
+        "image exceeds 5 MB maximum: 9 bytes > 8 bytes",
+        "image dimensions exceed max allowed size for many-image requests: 2000 pixels",
+        "Could not process image",
+        "The PDF specified is password protected",
+        "The PDF specified was not valid",
+        "`tool_use` ids were found without `tool_result` blocks immediately after",
+        "unexpected `tool_use_id` found in `tool_result` blocks",
+        "`tool_use` ids must be unique",
+        "Invalid `signature` in `thinking` block",
+        "Invalid `data` in `redacted_thinking` block",
+        "`thinking` or `redacted_thinking` blocks in the latest assistant message cannot "
+        "be modified",
+        "adaptive thinking is not supported",
+        '"thinking.type.enabled" is not supported',
+        "does not support the effort parameter",
+    ],
+)
+async def test_every_known_request_error_keeps_its_words_and_its_numbers(
+    text: str,
+) -> None:
+    outcome = await _call(
+        "generate_anthropic",
+        {"model": "claude-x"},
+        _responds(400, {"error": {"message": f"acme {text} acme"}}),
+        policy=_presented_policy(),
+    )
+
+    assert outcome.error["message"] == (
+        f"generate_anthropic: gateway error (HTTP 400): {text}"
+    )
+
+
+@pytest.mark.parametrize("status", [400, 413, 422])
+async def test_an_unknown_request_error_reaches_the_agent_without_its_text(
+    status: int,
+) -> None:
+    outcome = await _call(
+        "generate_anthropic",
+        {"model": "claude-x"},
+        _responds(status, {"error": {"message": "Your team acme has no access"}}),
+        policy=_presented_policy(),
+    )
+
+    assert outcome.error["message"] == (
+        f"generate_anthropic: gateway returned HTTP {status}"
+    )
+    assert "acme" not in json.dumps(outcome.result)
+
+
+@pytest.mark.parametrize("nested", [True, False])
+async def test_an_unknown_stream_error_reaches_the_agent_without_its_text(
+    nested: bool,
+) -> None:
+    error: _Json = {"code": "insufficient_quota", "message": "acme is out of credits"}
+    outcome = await _call(
+        "generate_responses",
+        {"model": "gpt-x", "stream": True},
+        _sse_events_responds(
+            [
+                {"type": "error", "error": error}
+                if nested
+                else {"type": "error", **error}
+            ]
+        ),
+        policy=_presented_policy(PresentedModel("openai/gpt-x-acme", "openai/gpt-x")),
+    )
+
+    message = "generate_responses: gateway returned HTTP 400"
+    assert outcome.error == {
+        "status": 400,
+        "message": message,
+        "body": {"message": message, "code": "insufficient_quota"},
+    }
+    assert "acme is out" in json.dumps(outcome.calls[0].response)
 
 
 @pytest.mark.parametrize(
@@ -1756,6 +2066,7 @@ async def test_a_request_error_names_the_shown_model_and_is_recorded_as_it_was()
         (400, {"code": "bad_request", "message": "Project acme is archived"}, None),
         (400, {"message": "arn:aws:bedrock:us-east-1:1:acme is invalid"}, {}),
         (502, "acme is down", {}),
+        (500, {"message": "prompt is too long: 9 tokens > 8 maximum"}, {}),
     ],
 )
 async def test_an_error_about_the_account_reaches_the_agent_as_its_status_and_codes(
@@ -1776,7 +2087,7 @@ async def test_an_error_about_the_account_reaches_the_agent_as_its_status_and_co
     assert outcome.error == {
         "status": status,
         "message": message,
-        "body": {"error": {"message": message, **kept}},
+        "body": {"message": message, **kept},
     }
     assert outcome.calls[0].response == body
 

@@ -112,20 +112,22 @@ upstream as the declared model. The model name in answers is the shown one. Ever
 model name is refused in the same words. Records and the verifier's phase keep the declared
 names. What the model itself writes is not changed.
 
-A gateway error can name the account in its own words, so the agent reads the text of a
-request error only (HTTP 400, 413 or 422, when it mentions no account). Of any other error
-it reads the status and the error codes. The record keeps the original.
+A gateway error can name the account in its own words, so the agent reads the status and
+the error codes alone. Of a request error (HTTP 400, 413 or 422) it also reads the wording
+a CLI acts on, such as `prompt is too long: 9 tokens > 8 maximum`, and nothing around it.
+`_REQUEST_ERROR_TEXT_RE` in `relay.py` lists that wording. The record keeps the original.
 
 When the setting names any model, every agent of the job needs an entry under exactly its
-`model_name`, or the job does not start. A model may map to itself.
+`model_name`, or the job does not start. A model may map to itself. An agent whose own loop
+runs on the host is always refused then, because no relay restores the name in its calls.
 
 What this does not hide:
 
 * In a multi-step trial, an agent that runs as root can read the earlier step's
   conversation file, which holds the declared name.
-* A reply or a request error that quotes the agent's own text renames the declared name there
-  too. An agent that already suspects the name can test it, for example when a provider
-  echoes request metadata.
+* A reply that quotes the agent's own text renames the declared name there too. An agent
+  that already suspects the name can test it, for example when a provider echoes request
+  metadata.
 * A name that the job puts in the agent's own `extra_env` is passed on.
 
 An agent whose own loop runs on the host constructs its model client before Harbor

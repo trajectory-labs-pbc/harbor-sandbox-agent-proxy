@@ -80,6 +80,7 @@ class TrialRelay:
     verifier_conversation: dict[str, pydantic.JsonValue] | None = None
     refusal_reason: str | None = None
     record_error: Exception | None = None
+    _earlier_refusal: str | None = None
     _answered_agent_calls: int = 0
     _counts: dict[str, int] = dataclasses.field(
         default_factory=lambda: {
@@ -204,7 +205,13 @@ class TrialRelay:
         }
 
     async def resume_agent_phase(self) -> None:
-        """Re-enter the agent phase for a later step of a multi-step trial."""
+        """Re-enter the agent phase for a later step of a multi-step trial.
+
+        Each step is verified by itself, so a refusal of this one stays in the outcome
+        even when a later step's conversation is accepted.
+        """
+        if self._earlier_refusal is None and self.refusal_reason is not None:
+            self._earlier_refusal = f"in an earlier step, {self.refusal_reason}"
         self.phase = "agent"
         self.verifier_conversation = None
         self._checked_conversation = None
@@ -248,7 +255,7 @@ class TrialRelay:
             answered_agent_calls=self._answered_agent_calls,
             counts=dict(self._counts),
             dropped_betas=frozenset(self._dropped_betas),
-            refusal_reason=self.refusal_reason,
+            refusal_reason=self._earlier_refusal or self.refusal_reason,
             proxy_exit=self._proxy_exit,
             runner_atif=None,
             runner_atif_sha256=None,
@@ -506,7 +513,8 @@ def _conversation_as_recorded(
             return (
                 "the selected conversation carries an assistant turn at position "
                 + f"{position} that no response the relay recorded earlier produced: "
-                + "the transcript was not produced by the graded model"
+                + "either the agent's client rewrote the turn, as some do to repair "
+                + "a refused request, or it was not produced by the graded model"
             )
         conversation.append(reply)
     conversation.extend(messages[-1:])

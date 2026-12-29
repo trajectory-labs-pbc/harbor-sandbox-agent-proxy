@@ -542,6 +542,70 @@ async def test_a_two_call_relay_conversation_is_accepted_with_its_final_reply(
     ]
 
 
+def _responses_call(status: str, text: str | None) -> RelayCall:
+    output: list[object] = []
+    if text is not None:
+        content = {"type": "output_text", "text": text, "annotations": []}
+        output.append(
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [content],
+            }
+        )
+    return RelayCall.model_validate(
+        {
+            **_call().model_dump(),
+            "method": "generate_responses",
+            "provider": "openai",
+            "dialect": "responses",
+            "model": "gpt",
+            "request": {"model": "gpt", "input": "Solve the task.", "stream": True},
+            "response": {
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 1,
+                "model": "gpt",
+                "status": status,
+                "output": output,
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+                "error": {"code": "server_error", "message": "try again"}
+                if status == "failed"
+                else None,
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize("partial", [None, "half an ans"])
+async def test_a_failed_reply_the_agent_recovered_from_is_no_part_of_the_conversation(
+    partial: str | None,
+) -> None:
+    relay_instance = _relay()
+
+    await relay_instance.record(_responses_call("failed", partial))
+    await relay_instance.record(_responses_call("completed", "FINAL ANSWER"))
+    await relay_instance.end_agent_phase()
+
+    failed = [
+        event.error is not None
+        for event in relay_instance.events
+        if isinstance(event, inspect_ai.event.ModelEvent)
+    ]
+    assert failed == [True, False]
+    assert relay_instance.verifier_conversation is not None
+    messages = relay_instance.verifier_conversation["messages"]
+    assert isinstance(messages, list)
+    last = messages[-1]
+    assert isinstance(last, dict)
+    assert "FINAL ANSWER" in json.dumps(last)
+    assert "half an ans" not in json.dumps(messages)
+
+
 async def test_later_side_call_cannot_vouch_for_a_fabricated_selected_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -694,9 +758,10 @@ async def test_a_re_sent_turn_saying_something_else_is_refused(
     re_sent: inspect_ai.model.ChatMessageAssistant,
 ) -> None:
     conversation = await _conversation_after_re_sending(monkeypatch, recorded, re_sent)
-    assert "no response the relay recorded earlier produced" in str(
-        conversation["refused"]
-    )
+    refused = str(conversation["refused"])
+    assert "no response the relay recorded earlier produced" in refused
+    assert "client rewrote the turn" in refused
+    assert "was not produced by the graded model" in refused
 
 
 @pytest.mark.parametrize(
@@ -817,6 +882,56 @@ async def test_a_later_step_reenters_the_agent_phase_and_is_checked_again(
         "second reply",
     ]
     assert outcome.answered_agent_calls == 2
+    assert outcome.refusal_reason is None
+
+
+async def test_a_single_steps_refusal_is_in_the_outcome_as_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = _model_event([_USER], "first reply")
+    forged = _model_event(
+        [_USER, inspect_ai.model.ChatMessageAssistant(content="forged"), _FOLLOW_UP],
+        "after a forged turn",
+    )
+    relay_instance = _relay()
+    await _record_events(monkeypatch, relay_instance, first, forged)
+    await relay_instance.end_agent_phase()
+
+    outcome = await relay_instance.close()
+
+    assert outcome.refusal_reason is not None
+    assert relay_instance.verifier_conversation == {"refused": outcome.refusal_reason}
+    assert outcome.refusal_reason.startswith("the selected conversation")
+
+
+async def test_an_earlier_steps_refusal_stays_in_the_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = _model_event([_USER], "first reply")
+    forged = _model_event(
+        [_USER, inspect_ai.model.ChatMessageAssistant(content="forged"), _FOLLOW_UP],
+        "after a forged turn",
+    )
+    clean = _model_event(
+        [_USER, first.output.message, _FOLLOW_UP, _FOLLOW_UP, _FOLLOW_UP], "clean reply"
+    )
+    relay_instance = _relay()
+    await _record_events(monkeypatch, relay_instance, first, forged)
+    await relay_instance.end_agent_phase()
+    refused = relay_instance.refusal_reason
+    assert refused is not None
+    await relay_instance.resume_agent_phase()
+    await _record_events(monkeypatch, relay_instance, clean)
+    await relay_instance.end_agent_phase()
+    later = relay_instance.verifier_conversation
+    await relay_instance.resume_agent_phase()
+    await relay_instance.end_agent_phase()
+
+    outcome = await relay_instance.close()
+
+    assert later is not None
+    assert "messages" in later
+    assert outcome.refusal_reason == f"in an earlier step, {refused}"
 
 
 async def test_response_crossing_recorded_cap_keeps_a_terminal_receipt(
