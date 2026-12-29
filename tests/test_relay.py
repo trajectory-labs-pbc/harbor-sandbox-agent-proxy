@@ -1313,6 +1313,29 @@ async def test_an_events_own_code_stands_in_for_a_missing_nested_one(
     }
 
 
+async def test_a_nested_code_wins_over_a_different_code_of_its_event() -> None:
+    outcome = await _call(
+        "generate_responses",
+        {"model": "gpt", "input": "hi", "stream": True},
+        _sse_events_responds(
+            [
+                {
+                    "type": "error",
+                    "code": "server_error",
+                    "error": {"code": "context_length_exceeded", "message": "full"},
+                }
+            ]
+        ),
+    )
+
+    assert outcome.error["status"] == 400
+    assert outcome.error["body"] == {
+        "code": "context_length_exceeded",
+        "message": "full",
+    }
+    assert len(outcome.recorder.requests) == 1
+
+
 @pytest.mark.parametrize("message", [None, ""])
 async def test_a_gateways_empty_message_does_not_replace_the_relays(
     message: str | None,
